@@ -64,71 +64,44 @@ describe('KernelAuth connection options — geospatial result representation', (
 });
 
 describe('KernelAuth connection options — https transport', () => {
+  const hostName = (extra: Record<string, unknown>) => buildKernelConnectionOptions(opts(extra)).hostName;
+
   it('forwards host unchanged by default (kernel prepends https://)', () => {
-    expect(buildKernelConnectionOptions(opts({})).hostName).to.equal('h.databricks.com');
-    expect(buildKernelConnectionOptions(opts({ https: true })).hostName).to.equal('h.databricks.com');
+    expect(hostName({})).to.equal('h.databricks.com');
+    expect(hostName({ https: true })).to.equal('h.databricks.com');
   });
 
   it('selects plain HTTP via an explicit http:// host when https is false', () => {
-    expect(buildKernelConnectionOptions(opts({ https: false })).hostName).to.equal('http://h.databricks.com');
+    expect(hostName({ https: false })).to.equal('http://h.databricks.com');
+    expect(hostName({ host: 'localhost:3015', https: false })).to.equal('http://localhost:3015');
   });
 
-  it('carries the port into the http:// host (matching the Thrift URL)', () => {
-    expect(buildKernelConnectionOptions(opts({ host: 'localhost', port: 3015, https: false })).hostName).to.equal(
-      'http://localhost:3015',
-    );
-    // A port already embedded in `host` (the kernel convention) is preserved.
-    expect(buildKernelConnectionOptions(opts({ host: 'localhost:3015', https: false })).hostName).to.equal(
-      'http://localhost:3015',
-    );
-  });
-
-  it('does not double the port when it is set in both host and port', () => {
-    expect(buildKernelConnectionOptions(opts({ host: 'localhost:3015', port: 3015, https: false })).hostName).to.equal(
-      'http://localhost:3015',
-    );
-    expect(buildKernelConnectionOptions(opts({ host: '[::1]:3015', port: 3015, https: false })).hostName).to.equal(
-      'http://[::1]:3015',
-    );
-  });
-
-  it('strips a trailing slash from host before adding the port (matching Thrift)', () => {
-    expect(buildKernelConnectionOptions(opts({ host: 'localhost/', port: 3015, https: false })).hostName).to.equal(
-      'http://localhost:3015',
-    );
-    expect(buildKernelConnectionOptions(opts({ host: 'localhost:3015/', port: 3015, https: false })).hostName).to.equal(
-      'http://localhost:3015',
-    );
-  });
-
-  const hostName = (extra: Record<string, unknown>) => buildKernelConnectionOptions(opts(extra)).hostName;
-
-  it('normalizes an existing http:// scheme in host instead of prefixing it again', () => {
+  it('replaces an existing http(s):// scheme in host with http:// when https is false', () => {
     expect(hostName({ host: 'http://localhost:3015', https: false })).to.equal('http://localhost:3015');
-    expect(hostName({ host: 'http://localhost:3015', port: 3015, https: false })).to.equal('http://localhost:3015');
-    expect(hostName({ host: 'HTTP://localhost', port: 3015, https: false })).to.equal('http://localhost:3015');
-    expect(hostName({ host: 'http://localhost:3015/', https: false })).to.equal('http://localhost:3015');
-  });
-
-  it('replaces an existing https:// scheme in host with http:// when https is false', () => {
+    expect(hostName({ host: 'HTTP://localhost', https: false })).to.equal('http://localhost');
     expect(hostName({ host: 'https://localhost:3015', https: false })).to.equal('http://localhost:3015');
-    expect(hostName({ host: 'https://localhost', port: 3015, https: false })).to.equal('http://localhost:3015');
-    expect(hostName({ host: 'https://[::1]:3015', port: 3015, https: false })).to.equal('http://[::1]:3015');
+    expect(hostName({ host: 'https://[::1]:3015', https: false })).to.equal('http://[::1]:3015');
   });
 
   it('forwards a full-URL host unchanged when https is not false', () => {
     expect(hostName({ host: 'https://h.databricks.com' })).to.equal('https://h.databricks.com');
     expect(hostName({ host: 'http://localhost:3015', https: true })).to.equal('http://localhost:3015');
   });
+});
 
-  it('does not mistake an IPv6 literal for an embedded port', () => {
-    expect(buildKernelConnectionOptions(opts({ host: '[::1]', port: 3015, https: false })).hostName).to.equal(
-      'http://[::1]:3015',
-    );
-    // Same URL shape as the Thrift transport, which also requires brackets.
-    expect(buildKernelConnectionOptions(opts({ host: '::1', port: 3015, https: false })).hostName).to.equal(
-      'http://::1:3015',
-    );
+describe('KernelAuth connection options — port passthrough', () => {
+  const native = (extra: Record<string, unknown>) =>
+    buildKernelConnectionOptions(opts(extra)) as { hostName: string; port?: number };
+
+  it('passes a set port to the binding unchanged', () => {
+    expect(native({ port: 8443 })).to.include({ hostName: 'h.databricks.com', port: 8443 });
+    expect(native({ port: 3015, https: false })).to.include({ hostName: 'http://h.databricks.com', port: 3015 });
+  });
+
+  it('sends no port key when the port is omitted', () => {
+    for (const extra of [{}, { port: undefined }, { port: null }]) {
+      expect(native(extra), JSON.stringify(extra)).to.not.have.property('port');
+    }
   });
 });
 
