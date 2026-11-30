@@ -255,7 +255,7 @@ describe('DBSQLClient.connect', () => {
     expect(httpConnection.url).to.equal('http://localhost:3015:80/');
   });
 
-  it('treats a falsy port as the default (443 over HTTPS, 80 over HTTP), as the kernel path does', async () => {
+  it('treats a falsy port as the default (443 over HTTPS, 80 over HTTP) on Thrift', async () => {
     const client = new DBSQLClient();
 
     for (const port of [0, Number.NaN, undefined, null, '', false]) {

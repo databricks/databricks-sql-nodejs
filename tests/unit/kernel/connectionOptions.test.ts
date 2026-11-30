@@ -26,7 +26,7 @@ const PAT = { host: 'h.databricks.com', path: '/sql/1.0/warehouses/abc', token: 
 
 // Cast helper: the kernel connection-tuning/TLS options live on the internal
 // surface, so tests build untyped option literals.
-const opts = (extra: Record<string, unknown>) => ({ ...PAT, ...extra } as unknown as ConnectionOptions);
+const opts = (extra: Record<string, unknown>) => ({ ...PAT, ...extra }) as unknown as ConnectionOptions;
 
 describe('KernelAuth connection options — intervalsAsString default', () => {
   it('always sets intervalsAsString:true (thrift-compatible interval rendering)', () => {
@@ -93,69 +93,14 @@ describe('KernelAuth connection options — port passthrough', () => {
   const native = (extra: Record<string, unknown>) =>
     buildKernelConnectionOptions(opts(extra)) as { hostName: string; port?: number };
 
-  // [connection options, expected hostName, expected native port]. The host is passed through
-  // unchanged, and the kernel folds the port into it, so these are not folded here.
-  const sent: Array<[Record<string, unknown>, string, number]> = [
-    [{ port: 8443 }, 'h.databricks.com', 8443],
-    [{ port: 8443, https: true }, 'h.databricks.com', 8443],
-    [{ port: '8443' }, 'h.databricks.com', 8443], // a decimal string is accepted, as on Thrift
-    [{ port: 3015, https: false }, 'http://h.databricks.com', 3015],
-    [{ port: 443, https: false }, 'http://h.databricks.com', 443], // 443 is not the plain-HTTP default
-    [{ host: 'localhost', port: 3015, https: false }, 'http://localhost', 3015],
-    [{ host: 'https://h.databricks.com', port: 8443 }, 'https://h.databricks.com', 8443],
-    [{ host: 'h.databricks.com/', port: 8443 }, 'h.databricks.com/', 8443],
-    [{ host: '::1', port: 8443 }, '::1', 8443], // not bracketed here; the kernel brackets it
-    [{ host: '::1', port: 3015, https: false }, 'http://::1', 3015],
-    [{ host: 'user:pw@h.databricks.com', port: 8443 }, 'user:pw@h.databricks.com', 8443],
-    // A port already in host is left for the kernel to resolve; the driver sends both values.
-    [{ host: 'h.databricks.com:8443', port: 8443 }, 'h.databricks.com:8443', 8443],
-    [{ host: 'h.databricks.com:7000', port: 8443 }, 'h.databricks.com:7000', 8443],
-    [{ host: 'h.io/path:8443', port: 8443 }, 'h.io/path:8443', 8443],
-    [{ host: '', port: 8443 }, '', 8443],
-    // An explicit port is always sent; the kernel decides whether it is the default for the
-    // effective scheme, including an `http://` already in host with https unset.
-    [{ port: 443 }, 'h.databricks.com', 443],
-    [{ port: 443, https: true }, 'h.databricks.com', 443],
-    [{ port: 80, https: false }, 'http://h.databricks.com', 80],
-    [{ host: 'http://localhost', port: 443 }, 'http://localhost', 443],
-  ];
-  it('passes the host through unchanged and sends any explicit port', () => {
-    for (const [extra, wantHost, wantPort] of sent) {
-      const got = native(extra);
-      expect(got.hostName, JSON.stringify(extra)).to.equal(wantHost);
-      expect(got.port, JSON.stringify(extra)).to.equal(wantPort);
-    }
+  it('passes a set port to the binding unchanged', () => {
+    expect(native({ port: 8443 })).to.include({ hostName: 'h.databricks.com', port: 8443 });
+    expect(native({ port: 3015, https: false })).to.include({ hostName: 'http://h.databricks.com', port: 3015 });
   });
 
-  // No `port` key at all: unset or falsy, which means the default, as on Thrift.
-  const omitted: Array<[Record<string, unknown>, string]> = [
-    [{}, 'h.databricks.com'],
-    [{ port: undefined }, 'h.databricks.com'],
-    [{ port: null }, 'h.databricks.com'],
-    [{ port: 0 }, 'h.databricks.com'],
-    [{ port: '' }, 'h.databricks.com'],
-    [{ port: false }, 'h.databricks.com'],
-    [{ port: Number.NaN }, 'h.databricks.com'],
-    [{ port: 0, https: false }, 'http://h.databricks.com'],
-    [{ port: Number.NaN, https: false }, 'http://h.databricks.com'],
-    [{ host: 'h.databricks.com:8443' }, 'h.databricks.com:8443'], // port only in host
-  ];
-  it('sends no port when the port is unset or falsy', () => {
-    for (const [extra, wantHost] of omitted) {
-      const got = native(extra);
-      expect(got.hostName, JSON.stringify(extra)).to.equal(wantHost);
-      expect(got, JSON.stringify(extra)).to.not.have.property('port');
-    }
-  });
-
-  // Truthy values that are not a whole port number throw HiveDriverError before any native call,
-  // as Thrift does. The kernel does not see these.
-  const badPorts: unknown[] = [65536, -1, 1.5, Number.POSITIVE_INFINITY, true, 'abc', '8443x', '-1', '65536'];
-  it('rejects a truthy invalid port, with or without https: false', () => {
-    for (const port of badPorts) {
-      for (const extra of [{ port }, { port, https: false }]) {
-        expect(() => native(extra), String(port)).to.throw(HiveDriverError, /must be an integer between 1 and 65535/);
-      }
+  it('sends no port key when the port is omitted', () => {
+    for (const extra of [{}, { port: undefined }, { port: null }]) {
+      expect(native(extra), JSON.stringify(extra)).to.not.have.property('port');
     }
   });
 });

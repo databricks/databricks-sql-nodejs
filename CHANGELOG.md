@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Kernel backend: honor a custom `port` over HTTPS, as on Thrift. Requires `@databricks/databricks-sql-kernel-*` native packages that include databricks/databricks-sql-kernel#505; older packages ignore `port`.
+- Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
 - Release completed Thrift CloudFetch body-reader listeners so idle connections do not retain downloaded result buffers.
 
 ## 3.1.0

@@ -270,10 +270,8 @@ export interface KernelFederationOptions {
 }
 
 /**
- * Connection port forwarded to the napi binding's `ConnectionOptions.port`.
- * The kernel folds it into the host (`fold_host_port`). Any explicit port is
- * sent, 443 included; the kernel treats the scheme's default as a no-op (see
- * `buildKernelPort`).
+ * Connection port forwarded as is to the napi binding's `ConnectionOptions.port`.
+ * The kernel validates it and folds it into the host.
  */
 export interface KernelPortOptions {
   port?: number;
@@ -841,22 +839,6 @@ export function buildKernelProxyOptions(options: ConnectionOptions): KernelProxy
   return { proxy: out };
 }
 
-// An explicit `port` is read as Thrift reads it (`options.port || 443`): a falsy value
-// (unset, null, '', 0, NaN, false) means the default. A truthy value must be a whole
-// port number, and a decimal string such as `'8443'` is accepted. Anything else throws,
-// as Thrift also fails on it.
-function explicitPort(port: unknown): number | undefined {
-  if (!port) return undefined;
-  let value = Number.NaN;
-  if (typeof port === 'number') value = port;
-  else if (typeof port === 'string' && /^[0-9]+$/.test(port)) value = Number(port);
-  if (value === 0) return undefined;
-  if (!Number.isInteger(value) || value < 1 || value > 65535) {
-    throw new HiveDriverError(`kernel backend: \`port\` must be an integer between 1 and 65535; got ${String(port)}.`);
-  }
-  return value;
-}
-
 // The host is passed through as given. The kernel owns port folding, IPv6 bracketing,
 // userinfo and path checks, and trailing-slash handling, and it prepends `https://` to a
 // bare host. The one rewrite left here is plain HTTP: `https: false` sends an explicit
@@ -864,13 +846,6 @@ function explicitPort(port: unknown): number | undefined {
 function buildKernelHostName(options: ConnectionOptions): string {
   if (options.https !== false) return options.host;
   return `http://${options.host.replace(/^https?:\/\//i, '')}`;
-}
-
-// The port sent to the kernel, or `undefined` for the default. Any explicit port is sent as
-// is: the kernel knows the effective scheme (including an `http://` already in `host`) and
-// treats that scheme's default port (443 for https, 80 for http) as a no-op.
-function buildKernelPort(options: ConnectionOptions): number | undefined {
-  return explicitPort(options.port);
 }
 
 export function buildKernelConnectionOptions(options: ConnectionOptions): KernelNativeConnectionOptions {
@@ -909,10 +884,9 @@ export function buildKernelConnectionOptions(options: ConnectionOptions): Kernel
     ...buildKernelProxyOptions(options),
   };
 
-  // Omitted when no port is set; any explicit port, 443 and 80 included, is sent.
-  const port = buildKernelPort(options);
-  if (port !== undefined) {
-    base.port = port;
+  // Passed through as is; the kernel validates it. Omitted when not set.
+  if (options.port !== undefined && options.port !== null) {
+    base.port = options.port;
   }
 
   if (options.enableGeoSpatialSupport !== undefined) {
