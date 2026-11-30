@@ -18,6 +18,7 @@ import {
   buildKernelTlsOptions,
   buildKernelHttpOptions,
   buildKernelRetryOptions,
+  buildKernelProxyOptions,
 } from '../../../lib/kernel/KernelAuth';
 import { ConnectionOptions } from '../../../lib/contracts/IDBSQLClient';
 import HiveDriverError from '../../../lib/errors/HiveDriverError';
@@ -413,6 +414,47 @@ describe('KernelAuth HTTP options (buildKernelHttpOptions)', () => {
         buildKernelHttpOptions(opts({ customHeaders: { Authorization: 'Bearer x\r\nInjected: 1' } })),
       ).to.throw(HiveDriverError, /forbidden control character/);
     });
+  });
+});
+
+describe('KernelAuth proxy options (buildKernelProxyOptions)', () => {
+  const proxyUrl = (protocol: string) =>
+    buildKernelProxyOptions(opts({ proxy: { protocol, host: 'proxy.example', port: 1080 } })).proxy?.url;
+
+  // `socks` resolves at the proxy on Thrift (socks-proxy-agent), so it maps to
+  // `socks5h`; every other protocol keeps its own DNS mode.
+  const cases: Array<[string, string]> = [
+    ['http', 'http://proxy.example:1080'],
+    ['https', 'https://proxy.example:1080'],
+    ['socks', 'socks5h://proxy.example:1080'],
+    ['socks4', 'socks4://proxy.example:1080'],
+    ['socks4a', 'socks4a://proxy.example:1080'],
+    ['socks5', 'socks5://proxy.example:1080'],
+    ['socks5h', 'socks5h://proxy.example:1080'],
+  ];
+  for (const [protocol, url] of cases) {
+    it(`maps protocol '${protocol}' to ${url}`, () => {
+      expect(proxyUrl(protocol)).to.equal(url);
+    });
+  }
+
+  it('is empty without a proxy', () => {
+    expect(buildKernelProxyOptions(opts({}))).to.deep.equal({});
+  });
+
+  it('forwards credentials verbatim as separate fields, never in the URL', () => {
+    const auth = { username: 'u@:/#?', password: 'p@:/#?' };
+    const options = opts({ proxy: { protocol: 'socks', host: 'proxy.example', port: 1080, auth } });
+    expect(buildKernelProxyOptions(options)).to.deep.equal({
+      proxy: { url: 'socks5h://proxy.example:1080', username: auth.username, password: auth.password },
+    });
+  });
+
+  it('forwards noProxy as bypassHosts and folds into the full connection options', () => {
+    const native = buildKernelConnectionOptions(
+      opts({ proxy: { protocol: 'socks5', host: 'proxy.example', port: 1080 }, noProxy: 'h.databricks.com' }),
+    );
+    expect(native.proxy).to.deep.equal({ url: 'socks5://proxy.example:1080', bypassHosts: 'h.databricks.com' });
   });
 });
 
