@@ -31,6 +31,24 @@ const getColumnSchema = (columnName: string, type: TTypeId | undefined, position
 };
 
 describe('JsonResultHandler', () => {
+  it('reports no more rows without consuming the source when the schema is empty or missing', async () => {
+    for (const schema of [undefined, { columns: [] }]) {
+      const rowSetProvider = new ResultsProviderStub<TRowSet | undefined>(
+        [{ startRowOffset: new Int64(0), rows: [], columns: [] }],
+        undefined,
+      );
+      const result = new JsonResultHandler(new ClientContextStub(), rowSetProvider, {
+        schema,
+        status: { statusCode: TStatusCode.SUCCESS_STATUS },
+      });
+
+      expect(await rowSetProvider.hasMore()).to.be.true;
+      expect(await result.hasMore()).to.be.false;
+      expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([]);
+      expect(await rowSetProvider.hasMore()).to.be.true;
+    }
+  });
+
   it('should not buffer any data', async () => {
     const schema: TTableSchema = {
       columns: [getColumnSchema('table.id', TTypeId.STRING_TYPE, 1)],

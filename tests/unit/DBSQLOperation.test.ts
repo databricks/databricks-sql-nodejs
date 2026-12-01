@@ -999,6 +999,44 @@ describe('DBSQLOperation', () => {
           decode.restore();
         }
       });
+
+      for (const method of ['fetchAll', 'fetchChunk'] as const) {
+        it(`finishes column-based ${method} with empty Arrow metadata (${
+          prefetched ? 'prefetched' : 'fetched'
+        })`, async () => {
+          const context = new ClientContextStub();
+          const driver = sinon.spy(context.driver);
+          driver.getOperationStatusResp.operationState = TOperationState.FINISHED_STATE;
+          const schema = {
+            columns: [
+              {
+                columnName: 'Result',
+                position: 1,
+                typeDesc: { types: [{ primitiveEntry: { type: TTypeId.STRING_TYPE } }] },
+              },
+            ],
+          };
+          const metadata = {
+            status: { statusCode: TStatusCode.SUCCESS_STATUS },
+            resultFormat: TSparkRowSetType.COLUMN_BASED_SET,
+            schema,
+            arrowSchema: hiveSchemaToArrowSchema({ columns: [] }),
+          };
+          driver.getResultSetMetadataResp = metadata;
+          driver.fetchResultsResp.results!.columns = [];
+          const operation = createOperationForTest({
+            handle: operationHandleStub({ hasResultSet: true }),
+            context,
+            directResults: prefetched ? { resultSetMetadata: metadata } : undefined,
+          });
+
+          // Fail before fetching if normalization would cause an infinite loop.
+          expect(await operation.getSchema()).to.equal(schema);
+          expect(await operation[method]()).to.deep.equal([]);
+          expect(await operation.hasMoreRows()).to.be.false;
+          expect(driver.fetchResults.callCount).to.equal(1);
+        });
+      }
     }
 
     it('should throw an error in case of a status error', async () => {

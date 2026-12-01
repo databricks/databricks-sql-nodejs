@@ -2,6 +2,7 @@ import { expect } from 'chai';
 import {
   TColumnDesc,
   TGetResultSetMetadataResp,
+  TSparkRowSetType,
   TStatusCode,
   TTableSchema,
   TTypeDesc,
@@ -18,15 +19,30 @@ function stringColumn(columnName: string, position: number) {
 const placeholder: TTableSchema = { columns: [stringColumn('Result', 1)] };
 
 function metadata(schema: TTableSchema, arrowSchema?: Buffer): TGetResultSetMetadataResp {
-  return { status: { statusCode: TStatusCode.SUCCESS_STATUS }, schema, arrowSchema };
+  return {
+    status: { statusCode: TStatusCode.SUCCESS_STATUS },
+    resultFormat: TSparkRowSetType.ARROW_BASED_SET,
+    schema,
+    arrowSchema,
+  };
 }
 
 describe('getResultSchema', () => {
-  it('reports no columns when the Arrow schema has no fields', () => {
-    expect(getResultSchema(metadata(placeholder, hiveSchemaToArrowSchema({ columns: [] })))).to.deep.equal({
-      columns: [],
+  for (const resultFormat of [TSparkRowSetType.ARROW_BASED_SET, TSparkRowSetType.URL_BASED_SET]) {
+    it(`reports no columns for ${TSparkRowSetType[resultFormat]} when the Arrow schema has no fields`, () => {
+      const md = metadata(placeholder, hiveSchemaToArrowSchema({ columns: [] }));
+      md.resultFormat = resultFormat;
+      expect(getResultSchema(md)).to.deep.equal({ columns: [] });
     });
-  });
+  }
+
+  for (const resultFormat of [TSparkRowSetType.COLUMN_BASED_SET, undefined]) {
+    it(`keeps the placeholder with result format ${resultFormat} despite an empty Arrow schema`, () => {
+      const md = metadata(placeholder, hiveSchemaToArrowSchema({ columns: [] }));
+      md.resultFormat = resultFormat;
+      expect(getResultSchema(md)).to.equal(placeholder);
+    });
+  }
 
   it('keeps a real `Result` column', () => {
     const md = metadata(placeholder, hiveSchemaToArrowSchema(placeholder));
