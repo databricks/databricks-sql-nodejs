@@ -306,7 +306,7 @@ export default class DBSQLOperation implements IOperation {
       await this.waitUntilReadyThroughBackend(options);
 
       this.context.getLogger().log(LogLevel.debug, `Fetching schema for operation with id: ${this.id}`);
-      if (this.backend.getSchema) {
+      if (this.backend instanceof ThriftOperationBackend) {
         return (await this.backend.getSchema()) ?? null;
       }
       const metadata = await this.getResultMetadata();
