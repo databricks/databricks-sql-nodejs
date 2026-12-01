@@ -1,7 +1,9 @@
 import { expect } from 'chai';
 import { DBSQLClient } from '../../lib';
+import DBSQLOperation from '../../lib/DBSQLOperation';
 import { ConnectionOptions } from '../../lib/contracts/IDBSQLClient';
 import { InternalConnectionOptions } from '../../lib/contracts/InternalConnectionOptions';
+import { TTypeId } from '../../thrift/TCLIService_types';
 
 import config from './utils/config';
 
@@ -29,9 +31,24 @@ describe('schema of statements without output', () => {
       const columnsOf = async (statement: string) => {
         const operation = await session.executeStatement(statement, { maxRows });
         try {
+          const checkMetadata = async () => {
+            const schema = await operation.getSchema();
+            expect((await operation.getResultMetadata()).schema).to.deep.equal(schema);
+            if (!useKernel) {
+              const wireSchema = (await (operation as DBSQLOperation).getMetadata()).schema;
+              expect(
+                wireSchema?.columns.map((column) => ({
+                  name: column.columnName,
+                  type: column.typeDesc.types[0]?.primitiveEntry?.type,
+                })),
+              ).to.deep.equal([{ name: 'Result', type: TTypeId.STRING_TYPE }]);
+            }
+            return schema;
+          };
+
+          const schema = await checkMetadata();
           expect(await operation.fetchAll()).to.deep.equal([]);
-          const schema = await operation.getSchema();
-          expect((await operation.getResultMetadata()).schema).to.deep.equal(schema);
+          expect(await checkMetadata()).to.deep.equal(schema);
           return schema?.columns.map((column) => column.columnName);
         } finally {
           await operation.close();

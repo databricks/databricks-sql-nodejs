@@ -91,9 +91,11 @@ export default interface IOperation {
 
   /**
    * Fetch schema; returns null when hasResultSet is false or no schema is available.
-   * DDL returns { columns: [] } on kernel and on Thrift when Arrow metadata has
-   * no fields. Thrift retains its `Result STRING` placeholder without Arrow
-   * metadata (arrowEnabled: false or older protocols).
+   * Statements without output columns return { columns: [] } on kernel.
+   * Behavior change: Thrift also returns { columns: [] } when Arrow metadata
+   * has no fields, replacing its `Result STRING` placeholder. Check columns.length
+   * before accessing columns[0]. Without Arrow metadata (arrowEnabled: false or
+   * older protocols), Thrift retains the placeholder.
    * The deprecated getMetadata() retains the Thrift wire schema unchanged.
    */
   getSchema(options?: GetSchemaOptions): Promise<TTableSchema | null>;

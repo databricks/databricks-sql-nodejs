@@ -25,6 +25,7 @@ import ArrowResultConverter from '../../lib/result/ArrowResultConverter';
 import ArrowResultHandler from '../../lib/result/ArrowResultHandler';
 import CloudFetchResultHandler from '../../lib/result/CloudFetchResultHandler';
 import ResultSlicer from '../../lib/result/ResultSlicer';
+import RowSetProvider from '../../lib/result/RowSetProvider';
 import { hiveSchemaToArrowSchema } from '../../lib/result/utils';
 
 import ClientContextStub from './.stubs/ClientContextStub';
@@ -954,51 +955,62 @@ describe('DBSQLOperation', () => {
     });
 
     for (const prefetched of [true, false]) {
-      it(`normalizes DDL schemas once with ${prefetched ? 'prefetched' : 'fetched'} metadata`, async () => {
-        const context = new ClientContextStub();
-        const driver = sinon.spy(context.driver);
-        driver.getOperationStatusResp.operationState = TOperationState.FINISHED_STATE;
+      for (const resultFormat of [TSparkRowSetType.ARROW_BASED_SET, TSparkRowSetType.URL_BASED_SET]) {
+        it(`normalizes empty output schemas once for ${TSparkRowSetType[resultFormat]} with ${
+          prefetched ? 'prefetched' : 'fetched'
+        } metadata`, async () => {
+          const context = new ClientContextStub();
+          const driver = sinon.spy(context.driver);
+          driver.getOperationStatusResp.operationState = TOperationState.FINISHED_STATE;
 
-        // DDL on Thrift: placeholder `Result` column, Arrow schema with no fields.
-        const placeholder = {
-          columns: [
-            {
-              columnName: 'Result',
-              position: 1,
-              typeDesc: { types: [{ primitiveEntry: { type: TTypeId.STRING_TYPE } }] },
-            },
-          ],
-        };
-        const metadata = {
-          status: { statusCode: TStatusCode.SUCCESS_STATUS },
-          resultFormat: TSparkRowSetType.ARROW_BASED_SET,
-          schema: placeholder,
-          arrowSchema: hiveSchemaToArrowSchema({ columns: [] }),
-        };
-        driver.getResultSetMetadataResp = metadata;
-        const decode = sinon.spy(RecordBatchReader, 'from');
-        try {
-          const operation = createOperationForTest({
-            handle: operationHandleStub({ hasResultSet: true }),
-            context,
-            directResults: prefetched ? { resultSetMetadata: metadata } : undefined,
-          });
+          // DDL on Thrift: placeholder `Result` column, Arrow schema with no fields.
+          const placeholder = {
+            columns: [
+              {
+                columnName: 'Result',
+                position: 1,
+                typeDesc: { types: [{ primitiveEntry: { type: TTypeId.STRING_TYPE } }] },
+              },
+            ],
+          };
+          const metadata = {
+            status: { statusCode: TStatusCode.SUCCESS_STATUS },
+            resultFormat,
+            schema: placeholder,
+            arrowSchema: hiveSchemaToArrowSchema({ columns: [] }),
+          };
+          driver.getResultSetMetadataResp = metadata;
+          const decode = sinon.spy(RecordBatchReader, 'from');
+          try {
+            const operation = createOperationForTest({
+              handle: operationHandleStub({ hasResultSet: true }),
+              context,
+              directResults: prefetched ? { resultSetMetadata: metadata } : undefined,
+            });
 
-          const schema = await operation.getSchema();
-          expect(schema).to.deep.equal({ columns: [] });
-          expect(await operation.getSchema()).to.equal(schema);
-          expect((await operation.getResultMetadata()).schema).to.equal(schema);
-          // The deprecated wire accessor stays verbatim.
-          expect(await operation.getMetadata()).to.equal(metadata);
-          expect(metadata.schema).to.equal(placeholder);
-          expect(await operation.fetchAll()).to.deep.equal([]);
-          expect(driver.fetchResults.called).to.be.false;
-          expect(driver.getResultSetMetadata.callCount).to.equal(prefetched ? 0 : 1);
-          expect(decode.callCount).to.equal(1);
-        } finally {
-          decode.restore();
-        }
-      });
+            const schema = await operation.getSchema();
+            expect(schema).to.deep.equal({ columns: [] });
+            expect(await operation.getSchema()).to.equal(schema);
+            expect((await operation.getResultMetadata()).schema).to.equal(schema);
+            // The deprecated wire accessor stays verbatim.
+            expect(await operation.getMetadata()).to.equal(metadata);
+            expect(metadata.schema).to.equal(placeholder);
+            const handler = await operation.getResultHandler();
+            expect(handler).to.be.instanceOf(ResultSlicer);
+            const converter = (handler as ResultSlicer<any>)['source'];
+            expect(converter).to.be.instanceOf(ArrowResultConverter);
+            expect((converter as ArrowResultConverter)['source']).to.be.instanceOf(
+              resultFormat === TSparkRowSetType.URL_BASED_SET ? CloudFetchResultHandler : ArrowResultHandler,
+            );
+            expect(await operation.fetchAll()).to.deep.equal([]);
+            expect(driver.fetchResults.called).to.be.false;
+            expect(driver.getResultSetMetadata.callCount).to.equal(prefetched ? 0 : 1);
+            expect(decode.callCount).to.equal(1);
+          } finally {
+            decode.restore();
+          }
+        });
+      }
 
       for (const method of ['fetchAll', 'fetchChunk'] as const) {
         it(`finishes column-based ${method} with empty Arrow metadata (${
@@ -1030,7 +1042,6 @@ describe('DBSQLOperation', () => {
             directResults: prefetched ? { resultSetMetadata: metadata } : undefined,
           });
 
-          // Fail before fetching if normalization would cause an infinite loop.
           expect(await operation.getSchema()).to.equal(schema);
           expect(await operation[method]()).to.deep.equal([]);
           expect(await operation.hasMoreRows()).to.be.false;
@@ -1345,6 +1356,43 @@ describe('DBSQLOperation', () => {
       expect(hasMoreRowsStub.called).to.be.true;
       expect(fetchedData).to.deep.equal(originalData);
     });
+  });
+
+  describe('fetching column-based results without columns', () => {
+    for (const prefetched of [true, false]) {
+      for (const schema of [undefined, { columns: [] }]) {
+        for (const method of ['fetchAll', 'fetchChunk'] as const) {
+          it(`finishes ${method} with ${schema ? 'an empty' : 'a missing'} schema and ${
+            prefetched ? 'prefetched' : 'fetched'
+          } metadata`, async () => {
+            const context = new ClientContextStub();
+            const driver = sinon.spy(context.driver);
+            driver.getOperationStatusResp.operationState = TOperationState.FINISHED_STATE;
+            const metadata = {
+              status: { statusCode: TStatusCode.SUCCESS_STATUS },
+              resultFormat: TSparkRowSetType.COLUMN_BASED_SET,
+              schema,
+            };
+            driver.getResultSetMetadataResp = metadata;
+            const operation = createOperationForTest({
+              handle: operationHandleStub({ hasResultSet: true }),
+              context,
+              directResults: prefetched ? { resultSetMetadata: metadata } : undefined,
+            });
+            // Reject source polling so the old infinite loop fails deterministically.
+            const sourceHasMore = sinon
+              .stub(operation._data as RowSetProvider, 'hasMore')
+              .rejects(new Error('An empty-schema result handler must not poll the source'));
+
+            expect(await operation[method]()).to.deep.equal([]);
+            expect(await operation.hasMoreRows()).to.be.false;
+            expect(sourceHasMore.called).to.be.false;
+            expect(driver.fetchResults.called).to.be.false;
+            expect(driver.getResultSetMetadata.callCount).to.equal(prefetched ? 0 : 1);
+          });
+        }
+      }
+    }
   });
 
   describe('hasMoreRows', () => {
