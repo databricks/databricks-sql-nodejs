@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import os from 'os';
+import { HeadersInit } from 'node-fetch';
 import { ConnectionOptions } from '../contracts/IDBSQLClient';
 import { ClientConfig } from '../contracts/IClientContext';
 import { InternalConnectionOptions } from '../contracts/InternalConnectionOptions';
@@ -315,6 +316,12 @@ export type KernelNativeConnectionOptions = KernelSessionDefaults &
         azureClientId: string;
         azureClientSecret: string;
         azureTenantId?: string;
+      }
+    | {
+        hostName: string;
+        httpPath: string;
+        // Headers come from the `headerProvider` that `KernelBackend` passes to `openSession`.
+        authMode: 'External';
       }
   );
 
@@ -1116,9 +1123,70 @@ export function buildKernelConnectionOptions(options: ConnectionOptions): Kernel
     };
   }
 
+  // The kernel asks `KernelBackend`'s header provider for the headers of every
+  // request. That provider is the client's own `IAuthentication`, so caching and
+  // `enableTokenFederation` behave as on Thrift.
+  if (authType === 'custom' || authType === 'token-provider' || authType === 'external-token') {
+    return { ...base, authMode: 'External' };
+  }
+
   throw new HiveDriverError(
     `kernel backend: unsupported auth mode '${authType}'. ` +
-      "Supported modes on the kernel backend today: 'access-token' (PAT), 'static-token', and 'databricks-oauth' " +
-      '(M2M with oauthClientId+oauthClientSecret, or U2M with neither).',
+      "Supported modes on the kernel backend today: 'access-token' (PAT), 'static-token', 'databricks-oauth' " +
+      "(M2M with oauthClientId+oauthClientSecret, or U2M with neither), 'custom', 'token-provider' and 'external-token'.",
   );
+}
+
+/**
+ * Convert the headers an `IAuthentication.authenticate()` returns into the napi
+ * `HeaderEntry` list, with the values node-fetch sends on Thrift: every
+ * `HeadersInit` shape is accepted, values (string arrays included) are
+ * stringified, and a repeated name (any case) is combined with `, ` under the
+ * first name seen. Unlike Thrift, which sends the literal text, `undefined` and
+ * `null` values are skipped. The kernel ignores the
+ * headers it manages itself (such as `User-Agent`) and fails the request on a
+ * CR, LF or NUL in a value. Values are never put in error messages.
+ */
+export function toKernelHeaderEntries(headers: HeadersInit): Array<{ name: string; value: string }> {
+  const entries: Array<{ name: string; value: string }> = [];
+  const byName = new Map<string, { name: string; value: string }>();
+  const add = (name: unknown, value: unknown) => {
+    if (value === undefined || value === null) {
+      return;
+    }
+    const text = String(value);
+    const key = String(name).toLowerCase();
+    const existing = byName.get(key);
+    if (existing) {
+      existing.value = `${existing.value}, ${text}`;
+    } else {
+      const entry = { name: String(name), value: text };
+      byName.set(key, entry);
+      entries.push(entry);
+    }
+  };
+
+  if (!headers || typeof headers !== 'object') {
+    return entries;
+  }
+  if (Array.isArray(headers)) {
+    headers.forEach((pair: unknown, index) => {
+      if (!Array.isArray(pair) || pair.length !== 2) {
+        throw new TypeError(
+          `Custom credentials provider returned header pair ${index} that is not a [name, value] tuple`,
+        );
+      }
+      add(pair[0], pair[1]);
+    });
+  } else if (typeof (headers as { forEach?: unknown }).forEach === 'function') {
+    // `Headers` (node-fetch or WHATWG): `forEach` yields each name once, values already combined.
+    (headers as { forEach(cb: (value: unknown, name: unknown) => void): void }).forEach((value, name) =>
+      add(name, value),
+    );
+  } else {
+    for (const [name, value] of Object.entries(headers)) {
+      add(name, value);
+    }
+  }
+  return entries;
 }

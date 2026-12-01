@@ -593,9 +593,8 @@ export interface ArrowSchema {
  * `'OAuthM2m'`, `'OAuthU2m'`, `'AzureSpM2m'`).
  *
  * Mirrors the kernel [`AuthConfig`] variants this binding supports.
- * `OAuthFederation` / `External` are intentionally not exposed yet — the
- * kernel marks federation as not-yet-implemented and `External` is a
- * Rust-trait escape hatch with no JS-callback bridge.
+ * `OAuthFederation` is intentionally not exposed yet — the kernel marks
+ * federation as not-yet-implemented.
  */
 export declare const enum AuthMode {
   /** Personal access token (`token`). */
@@ -621,7 +620,12 @@ export declare const enum AuthMode {
    * `azureWorkspaceResourceId` is set — additionally sends the SP
    * management token for an RBAC-only service principal.
    */
-  AzureSpM2m = 'AzureSpM2m'
+  AzureSpM2m = 'AzureSpM2m',
+  /**
+   * Caller-supplied credentials: the `headerProvider` passed to
+   * `openSession`, called once per authenticated request.
+   */
+  External = 'External'
 }
 
 /**
@@ -1250,10 +1254,16 @@ export interface NamedTypedValueInput {
  * `options.auth_mode` (PAT / OAuth M2M / OAuth U2M) — see
  * [`build_auth_config`].
  *
+ * `headerProvider` is required for, and only allowed with, `authMode`
+ * `External`. It is an async function returning `HeaderEntry[]` (usually an
+ * `Authorization` entry plus any extra headers), called once per
+ * authenticated request with no caching; the kernel's token-federation
+ * exchange does not run for it. A rejection fails that request.
+ *
  * The JS-visible name is `openSession` (napi-rs converts snake_case
  * to camelCase for free functions).
  */
-export declare function openSession(options: ConnectionOptions): Promise<Connection>
+export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null): Promise<Connection>
 
 /**
  * Programmatic HTTP/HTTPS proxy configuration, mirroring the kernel's

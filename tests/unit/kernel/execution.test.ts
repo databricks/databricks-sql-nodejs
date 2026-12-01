@@ -475,9 +475,9 @@ describe('KernelBackend', () => {
   // path (M0 was PAT-only, but the OAuth M2M+U2M feature on kernel-auth-u2m
   // accepts the full set of `databricks-oauth` variants). M2M/U2M flow-
   // dispatch coverage lives in auth-m2m.test.ts / auth-u2m.test.ts;
-  // out-of-scope auth modes are now whatever neither PAT nor
-  // `databricks-oauth` covers (e.g. `token-provider`, `external-token`).
-  it('connect() rejects unsupported auth modes (non-PAT, non-OAuth)', async () => {
+  // Provider modes map to External (auth-external.test.ts), so only an
+  // unknown authType is unsupported.
+  it('connect() rejects unsupported auth modes', async () => {
     const connection = new FakeNativeConnection();
     const binding = makeBinding(connection);
     const backend = new KernelBackend({ context: makeContext(), nativeBinding: binding });
@@ -488,7 +488,7 @@ describe('KernelBackend', () => {
         host: 'example.databricks.com',
         path: '/sql/1.0/warehouses/abc',
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        authType: 'token-provider',
+        authType: 'bogus',
       } as any);
     } catch (err) {
       thrown = err;
