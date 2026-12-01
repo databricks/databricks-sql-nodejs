@@ -1,0 +1,104 @@
+name: Build pinned kernel
+description: Build the native binding at KERNEL_REV after setup-node and setup-jfrog.
+
+inputs:
+  app-id:
+    description: GitHub App ID with read access to the kernel repository.
+    required: true
+  private-key:
+    description: GitHub App private key.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Read pinned kernel SHA
+      id: kernel-rev
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [[ ! -f KERNEL_REV ]]; then
+          echo "::error::KERNEL_REV file missing"
+          exit 1
+        fi
+        REV=$(tr -d '[:space:]' < KERNEL_REV)
+        if [[ ! "$REV" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::KERNEL_REV must be a 40-char commit SHA, got: $REV"
+          exit 1
+        fi
+        echo "rev=$REV" >> "$GITHUB_OUTPUT"
+        echo "Pinned kernel SHA: $REV"
+
+    - name: Generate GitHub App token (kernel repo read access)
+      id: app-token
+      uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
+      with:
+        app-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        owner: databricks
+        repositories: databricks-sql-kernel
+
+    - name: Check out kernel at pinned SHA
+      uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      with:
+        repository: databricks/databricks-sql-kernel
+        ref: ${{ steps.kernel-rev.outputs.rev }}
+        token: ${{ steps.app-token.outputs.token }}
+        path: databricks-sql-kernel
+        persist-credentials: false
+
+    - name: Set up Rust toolchain
+      uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1.15.2
+      with:
+        cache: false
+
+    - name: Cache cargo build artifacts
+      uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      with:
+        # The napi binding has its own Cargo workspace and target directory.
+        workspaces: databricks-sql-kernel/napi
+        key: kernel-${{ steps.kernel-rev.outputs.rev }}
+
+    - name: Configure Cargo for JFrog proxy
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p ~/.cargo
+        cat > ~/.cargo/config.toml << 'EOF'
+        [source.crates-io]
+        replace-with = "jfrog"
+        [source.jfrog]
+        registry = "sparse+https://databricks.jfrog.io/artifactory/api/cargo/db-cargo-remote/index/"
+        [registries.jfrog]
+        index = "sparse+https://databricks.jfrog.io/artifactory/api/cargo/db-cargo-remote/index/"
+        credential-provider = ["cargo:token"]
+        EOF
+        echo "CARGO_REGISTRIES_JFROG_TOKEN=Bearer ${JFROG_ACCESS_TOKEN}" >> "$GITHUB_ENV"
+
+    - name: Build napi binding from pinned kernel
+      shell: bash
+      env:
+        DATABRICKS_SQL_KERNEL_REPO: ${{ github.workspace }}/databricks-sql-kernel
+      run: npm run build:native
+
+    - name: Assert committed binding matches KERNEL_REV
+      shell: bash
+      run: |
+        if ! git diff --exit-code -- native/kernel/index.d.ts native/kernel/index.js; then
+          echo "::error::native/kernel/index.d.ts / index.js are out of sync with KERNEL_REV. Run 'npm run build:native' against that kernel SHA and commit native/kernel/index.*."
+          exit 1
+        fi
+
+    - name: Smoke-check source-built binding loads
+      shell: bash
+      run: |
+        node <<'JS'
+        const files = require('fs').readdirSync('./native/kernel').filter((name) => name.endsWith('.node'));
+        if (files.length !== 1) throw new Error('Expected one source-built native binary');
+        const local = require(`./native/kernel/${files[0]}`);
+        const binding = require('./native/kernel');
+        if (typeof local.openSession !== 'function' || binding.Connection !== local.Connection) {
+          throw new Error('Kernel router did not load the source-built binding');
+        }
+        console.log('kernel binding ok:', binding.version());
+        JS

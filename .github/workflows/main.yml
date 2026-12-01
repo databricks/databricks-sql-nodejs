@@ -111,9 +111,7 @@ jobs:
       group: databricks-protected-runner-group
       labels: linux-ubuntu-latest
     environment: azure-prod
-    # Cap job time so a wedged matrix entry doesn't hold a runner +
-    # warehouse session for GitHub's 6-hour default. Tests historically
-    # complete in <15min; 30min leaves room for warehouse cold-start.
+    # Includes the pinned native build, warehouse startup, and the test suite.
     timeout-minutes: 30
     strategy:
       # Run all matrix entries even if one fails so a Node-version-specific
@@ -160,10 +158,15 @@ jobs:
             ${{ runner.os }}-${{ matrix.node-version }}-build-${{ env.cache-name }}-
             ${{ runner.os }}-${{ matrix.node-version }}-build-
             ${{ runner.os }}-${{ matrix.node-version }}-
+      - name: Install driver deps
+        run: npm ci
+      - name: Build pinned kernel
+        uses: ./.github/actions/build-kernel
+        with:
+          app-id: ${{ secrets.INTEGRATION_TEST_APP_ID }}
+          private-key: ${{ secrets.INTEGRATION_TEST_PRIVATE_KEY }}
       - name: Run e2e tests
-        run: |
-          npm ci
-          NODE_OPTIONS="--max-old-space-size=4096" npm run e2e
+        run: NODE_OPTIONS="--max-old-space-size=4096" npm run e2e
       - run: tar -cvf ${{ env.NYC_REPORT_DIR }}.tar ${{ env.NYC_REPORT_DIR }}
       - name: Store coverage report
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
