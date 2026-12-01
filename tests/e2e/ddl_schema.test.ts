@@ -7,12 +7,15 @@ import config from './utils/config';
 
 // From #309: DDL and an empty SELECT both return no rows; only the schema tells them apart.
 describe('schema of statements without output', () => {
-  for (const [name, useKernel] of [
-    ['Thrift', false],
-    ['kernel', true],
+  for (const { name, useKernel, arrowEnabled, maxRows } of [
+    { name: 'Thrift with direct results', useKernel: false, arrowEnabled: true, maxRows: undefined },
+    { name: 'Thrift without direct results', useKernel: false, arrowEnabled: true, maxRows: null },
+    { name: 'Thrift without Arrow', useKernel: false, arrowEnabled: false, maxRows: undefined },
+    { name: 'kernel', useKernel: true, arrowEnabled: true, maxRows: undefined },
   ] as const) {
-    it(`reports no columns for DDL with ${name}`, async () => {
+    it(`reports the expected schema with ${name}`, async () => {
       const client = new DBSQLClient();
+      client.getConfig().arrowEnabled = arrowEnabled;
       await client.connect({
         host: config.host,
         path: config.path,
@@ -20,13 +23,15 @@ describe('schema of statements without output', () => {
         useKernel,
       } as ConnectionOptions & InternalConnectionOptions);
       const session = await client.openSession({ initialCatalog: config.catalog, initialSchema: config.schema });
-      const table = `dbsql_nodejs_sdk_e2e_ddl_schema_${name.toLowerCase()}_${config.tableSuffix}`;
+      const table = `dbsql_nodejs_sdk_e2e_ddl_schema_${name.toLowerCase().replace(/ /g, '_')}_${config.tableSuffix}`;
+      const ddlColumns = arrowEnabled ? [] : ['Result'];
 
       const columnsOf = async (statement: string) => {
-        const operation = await session.executeStatement(statement);
+        const operation = await session.executeStatement(statement, { maxRows });
         try {
           expect(await operation.fetchAll()).to.deep.equal([]);
           const schema = await operation.getSchema();
+          expect((await operation.getResultMetadata()).schema).to.deep.equal(schema);
           return schema?.columns.map((column) => column.columnName);
         } finally {
           await operation.close();
@@ -37,8 +42,8 @@ describe('schema of statements without output', () => {
       try {
         await columnsOf(`DROP TABLE IF EXISTS ${table}`);
         expect(await columnsOf(`SELECT 'sample' AS Result WHERE 1 = 0`)).to.deep.equal(['Result']);
-        expect(await columnsOf(`CREATE TABLE ${table} (col1 INT)`)).to.deep.equal([]);
-        expect(await columnsOf(`DROP TABLE ${table}`)).to.deep.equal([]);
+        expect(await columnsOf(`CREATE TABLE ${table} (col1 INT)`)).to.deep.equal(ddlColumns);
+        expect(await columnsOf(`DROP TABLE ${table}`)).to.deep.equal(ddlColumns);
       } finally {
         try {
           try {
