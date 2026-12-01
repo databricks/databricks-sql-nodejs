@@ -3,21 +3,9 @@ name: Kernel E2E Tests
 # Runs the kernel backend e2e suite (tests/e2e/kernel/**) against a real
 # Databricks warehouse with a freshly-built napi-rs kernel binding.
 #
-# The kernel is a private repo with no published binary artifact. We pin
-# a kernel SHA in the `KERNEL_REV` file at the repo root, check the kernel
-# out via a GitHub App token, and run `npm run build:native` to compile
-# the napi binding into native/kernel/ in the same checkout the tests run
-# against. Bumping `KERNEL_REV` is the ONLY way to pick up a new kernel
-# version — this keeps the driver <-> kernel pair bisectable, so a driver
-# change and the kernel revision it depends on always land together.
-#
-# Why this exists: the committed native/kernel/index.d.ts + index.js are the
-# TypeScript declarations and the napi-rs platform router; the actual
-# `.node` binary is gitignored (large, per-platform) and is NOT in the
-# repo. The standard `main.yml` e2e job has no binary, so its kernel suite
-# skips (it gates on DATABRICKS_PECOTESTING_* secrets it doesn't set).
-# This workflow is what actually exercises the kernel path end-to-end against
-# a known kernel revision.
+# Both E2E workflows build the native binding from KERNEL_REV through the
+# shared build-kernel action. The generated types and router are checked
+# against the committed files so the driver/kernel pair stays reproducible.
 #
 # Gate semantics:
 #   - Plain PR events post a synthetic-success check so the required
@@ -157,10 +145,8 @@ jobs:
           CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
           echo "Changed files:"
           echo "$CHANGED"
-          # Run when the kernel driver layer, the napi binding contract, kernel
-          # e2e tests, this workflow, the kernel revision pin, or core deps
-          # move.
-          if echo "$CHANGED" | grep -qE "^(lib/kernel/|lib/result/|native/kernel/|tests/e2e/kernel/|tests/e2e/utils/rowMaterialization\.ts|tests/unit/kernel/|\.github/workflows/kernel-e2e\.yml|KERNEL_REV|package\.json|package-lock\.json)"; then
+          # Run when kernel code, tests, build setup, revision, or dependencies change.
+          if echo "$CHANGED" | grep -qE "^(lib/kernel/|lib/result/|native/kernel/|tests/e2e/kernel/|tests/e2e/utils/rowMaterialization\.ts|tests/unit/kernel/|\.github/actions/build-kernel/|\.github/workflows/kernel-e2e\.yml|KERNEL_REV|package\.json|package-lock\.json)"; then
             echo "run_tests=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_tests=false" >> "$GITHUB_OUTPUT"
@@ -207,79 +193,12 @@ jobs:
         with:
           ref: ${{ needs.detect-changes.outputs.head_sha }}
 
-      - name: Read pinned kernel SHA
-        id: kernel-rev
-        run: |
-          if [[ ! -f KERNEL_REV ]]; then
-            echo "::error::KERNEL_REV file missing"
-            exit 1
-          fi
-          REV=$(tr -d '[:space:]' < KERNEL_REV)
-          if [[ ! "$REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::KERNEL_REV must be a 40-char commit SHA, got: $REV"
-            exit 1
-          fi
-          echo "rev=$REV" >> "$GITHUB_OUTPUT"
-          echo "Pinned kernel SHA: $REV"
-
-      - name: Generate GitHub App token (kernel repo read access)
-        id: app-token
-        uses: actions/create-github-app-token@f8d387b68d61c58ab83c6c016672934102569859 # v3.0.0
-        with:
-          app-id: ${{ secrets.INTEGRATION_TEST_APP_ID }}
-          private-key: ${{ secrets.INTEGRATION_TEST_PRIVATE_KEY }}
-          owner: databricks
-          repositories: databricks-sql-kernel
-
-      - name: Check out kernel at pinned SHA
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
-        with:
-          repository: databricks/databricks-sql-kernel
-          ref: ${{ steps.kernel-rev.outputs.rev }}
-          token: ${{ steps.app-token.outputs.token }}
-          path: databricks-sql-kernel
-
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 22.23.4
 
-      - name: Set up Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1.15.2
-        with:
-          cache: false
-
-      - name: Cache cargo build artifacts (keyed on kernel SHA)
-        uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
-        with:
-          workspaces: databricks-sql-kernel
-          key: kernel-${{ steps.kernel-rev.outputs.rev }}
-
       - name: Set up JFrog (npm registry proxy)
         uses: ./.github/actions/setup-jfrog
-
-      - name: Configure Cargo for JFrog proxy
-        shell: bash
-        # databricks-protected-runner-group blocks direct egress to
-        # index.crates.io, so cargo must route through JFrog's
-        # db-cargo-remote proxy. Reuses the JFrog token setup-jfrog
-        # exported into the environment.
-        run: |
-          set -euo pipefail
-          mkdir -p ~/.cargo
-          cat > ~/.cargo/config.toml << 'EOF'
-          [source.crates-io]
-          replace-with = "jfrog"
-          [source.jfrog]
-          registry = "sparse+https://databricks.jfrog.io/artifactory/api/cargo/db-cargo-remote/index/"
-          [registries.jfrog]
-          index = "sparse+https://databricks.jfrog.io/artifactory/api/cargo/db-cargo-remote/index/"
-          credential-provider = ["cargo:token"]
-          EOF
-          cat > ~/.cargo/credentials.toml << EOF
-          [registries.jfrog]
-          token = "Bearer ${JFROG_ACCESS_TOKEN}"
-          EOF
-          echo "CARGO_REGISTRIES_JFROG_TOKEN=Bearer ${JFROG_ACCESS_TOKEN}" >> "$GITHUB_ENV"
 
       # Restore the same `~/.npm` cache main.yml's e2e job warms. A couple of
       # lockfile entries resolve to `npm-proxy.dev.databricks.com` (a dev proxy
@@ -302,31 +221,11 @@ jobs:
       - name: Install driver deps
         run: npm ci
 
-      - name: Build napi binding from pinned kernel
-        # build:native cd's into ${DATABRICKS_SQL_KERNEL_REPO}/napi, runs the
-        # napi-rs build, and copies index.* into native/kernel/. Pointing it at
-        # the SHA-pinned kernel checkout is what makes the binary match
-        # KERNEL_REV exactly.
-        env:
-          DATABRICKS_SQL_KERNEL_REPO: ${{ github.workspace }}/databricks-sql-kernel
-        run: npm run build:native
-
-      - name: Assert committed binding matches KERNEL_REV
-        # The committed native/kernel/index.d.ts + index.js are the consumer-facing
-        # type contract + platform router; they MUST correspond to the pinned
-        # kernel. build:native just regenerated them from the KERNEL_REV
-        # checkout, so any diff means the committed contract drifted from the
-        # pin — fail loudly and tell the author to commit the regenerated files.
-        # (The .node binaries are gitignored, so git diff only sees the contract.)
-        run: |
-          if ! git diff --exit-code -- native/kernel/index.d.ts native/kernel/index.js; then
-            echo "::error::native/kernel/index.d.ts / index.js are out of sync with KERNEL_REV ($(tr -d '[:space:]' < KERNEL_REV)). Run 'npm run build:native' against that kernel SHA and commit native/kernel/index.*."
-            exit 1
-          fi
-          echo "Committed binding matches KERNEL_REV."
-
-      - name: Smoke-check binding loads
-        run: node -e "const b=require('./native/kernel'); if(typeof b.version!=='function'){throw new Error('napi binding failed to load')} console.log('kernel binding ok:', b.version())"
+      - name: Build pinned kernel
+        uses: ./.github/actions/build-kernel
+        with:
+          app-id: ${{ secrets.INTEGRATION_TEST_APP_ID }}
+          private-key: ${{ secrets.INTEGRATION_TEST_PRIVATE_KEY }}
 
       - name: Run kernel e2e tests
         # Run through `nyc` (not bare `mocha`) so the `require: ['ts-node/register']`
@@ -410,6 +309,6 @@ jobs:
               completed_at: new Date().toISOString(),
               output: {
                 title: 'Skipped — no kernel-relevant changes',
-                summary: 'No files under lib/kernel/, lib/result/, native/kernel/, tests/e2e/kernel/, tests/e2e/utils/rowMaterialization.ts, tests/unit/kernel/, KERNEL_REV, package.json, or package-lock.json changed.'
+                summary: 'No kernel code, tests, build setup, revision, or dependencies changed.'
               }
             });

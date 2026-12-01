@@ -19,7 +19,6 @@ import { InternalConnectionOptions } from '../contracts/InternalConnectionOption
 import IDBSQLLogger, { LogLevel } from '../contracts/IDBSQLLogger';
 import AuthenticationError from '../errors/AuthenticationError';
 import HiveDriverError from '../errors/HiveDriverError';
-import ParameterError from '../errors/ParameterError';
 import { buildUserAgentString, normalizePemBytes } from '../utils';
 import driverVersion from '../version';
 import { DRIVER_NAME } from '../telemetry/types';
@@ -840,32 +839,13 @@ export function buildKernelProxyOptions(options: ConnectionOptions): KernelProxy
   return { proxy: out };
 }
 
+// The host is passed through as given. The kernel owns port folding, IPv6 bracketing,
+// userinfo and path checks, and trailing-slash handling, and it prepends `https://` to a
+// bare host. The one rewrite left here is plain HTTP: `https: false` sends an explicit
+// `http://` scheme, and the kernel's scheme-based default port then applies.
 function buildKernelHostName(options: ConnectionOptions): string {
-  const host = options.https === false ? `http://${options.host.replace(/^https?:\/\//i, '')}` : options.host;
-  const { port } = options;
-  if (port === undefined || port === null) return host;
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new ParameterError('kernel backend: port must be an integer between 0 and 65535');
-  }
-  const defaultPort = /^http:\/\//i.test(host) ? 80 : 443;
-  if (port === 0 || port === defaultPort) return host;
-
-  // Published kernel 1.5.0 ignores `port`; keep it in the host until the native packages are upgraded.
-  const normalized = (host.includes('://') ? host : `https://${host}`).replace(/\/+$/, '');
-  const authority = normalized.slice(normalized.indexOf('://') + 3);
-  try {
-    const url = new URL(normalized);
-    if (!['http:', 'https:'].includes(url.protocol) || /[@/?#\\]/.test(authority) || url.port === '0') {
-      throw new Error();
-    }
-    if (!url.port) url.port = String(port);
-    return url.origin;
-  } catch {
-    throw new ParameterError(
-      'kernel backend: a custom port requires a valid HTTP(S) host without credentials, a path, query or fragment; ' +
-        'IPv6 addresses need brackets',
-    );
-  }
+  if (options.https !== false) return options.host;
+  return `http://${options.host.replace(/^https?:\/\//i, '')}`;
 }
 
 export function buildKernelConnectionOptions(options: ConnectionOptions): KernelNativeConnectionOptions {
