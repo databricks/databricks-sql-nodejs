@@ -21,6 +21,7 @@ import {
 } from '../../../lib/kernel/KernelAuth';
 import { ConnectionOptions } from '../../../lib/contracts/IDBSQLClient';
 import HiveDriverError from '../../../lib/errors/HiveDriverError';
+import ParameterError from '../../../lib/errors/ParameterError';
 
 const PAT = { host: 'h.databricks.com', path: '/sql/1.0/warehouses/abc', token: 'dapi-x' };
 
@@ -93,9 +94,43 @@ describe('KernelAuth connection options — port passthrough', () => {
   const native = (extra: Record<string, unknown>) =>
     buildKernelConnectionOptions(opts(extra)) as { hostName: string; port?: number };
 
-  it('passes a set port to the binding unchanged', () => {
-    expect(native({ port: 8443 })).to.include({ hostName: 'h.databricks.com', port: 8443 });
-    expect(native({ port: 3015, https: false })).to.include({ hostName: 'http://h.databricks.com', port: 3015 });
+  it('also folds a custom port into the host for published bindings that ignore the port field', () => {
+    expect(native({ port: 8443 })).to.include({ hostName: 'https://h.databricks.com:8443', port: 8443 });
+    expect(native({ port: 3015, https: false })).to.include({ hostName: 'http://h.databricks.com:3015', port: 3015 });
+  });
+
+  it('keeps default ports and zero unchanged', () => {
+    for (const port of [0, 443]) {
+      expect(native({ port })).to.include({ hostName: 'h.databricks.com', port });
+    }
+    expect(native({ port: 80, https: false })).to.include({ hostName: 'http://h.databricks.com', port: 80 });
+  });
+
+  it('preserves an embedded custom port and replaces an embedded default port', () => {
+    expect(native({ host: 'https://h.databricks.com:9443/', port: 8443 }).hostName).to.equal(
+      'https://h.databricks.com:9443',
+    );
+    expect(native({ host: 'https://h.databricks.com:443/', port: 8443 }).hostName).to.equal(
+      'https://h.databricks.com:8443',
+    );
+    expect(native({ host: '[::1]', port: 3015, https: false }).hostName).to.equal('http://[::1]:3015');
+  });
+
+  it('rejects invalid ports before calling a binding that would ignore them', () => {
+    for (const port of [-1, 65536, 8443.5, Number.NaN, Infinity, '8443', true, '']) {
+      expect(() => native({ port }), String(port)).to.throw(ParameterError, /port must be an integer/);
+    }
+  });
+
+  it('rejects invalid hosts without including them in the error', () => {
+    for (const host of ['user:secret@h', 'h/path', 'h/a/..', 'h?secret', 'h#secret', 'h\\path', '::1', 'h:0', '']) {
+      expect(() => native({ host, port: 8443 }), host).to.throw(ParameterError, /custom port requires/);
+      try {
+        native({ host, port: 8443 });
+      } catch (error) {
+        expect((error as Error).message).not.to.include('secret');
+      }
+    }
   });
 
   it('sends no port key when the port is omitted', () => {
