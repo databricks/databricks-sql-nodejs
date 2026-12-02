@@ -227,11 +227,41 @@ describe('Arrow row materialization', () => {
               ]),
             ),
           );
-          const keys = ['150', '-5', '1', '0', '99999999999999999999999999999999999999'];
+          const keys = [
+            '150',
+            '-5',
+            '1',
+            '0',
+            '99999999999999999999999999999999999999',
+            '-99999999999999999999999999999999999999',
+            '-9007199254740993',
+            '-12345678901234567890',
+            '-12345678901234567891',
+          ];
           const expectedKeys =
             scale === 2
-              ? ['1.50', '-0.05', '0.01', '0.00', '999999999999999999999999999999999999.99']
-              : ['0.0000150', '-0.0000005', '0.0000001', '0.0000000', '9999999999999999999999999999999.9999999'];
+              ? [
+                  '1.50',
+                  '-0.05',
+                  '0.01',
+                  '0.00',
+                  '999999999999999999999999999999999999.99',
+                  '-999999999999999999999999999999999999.99',
+                  '-90071992547409.93',
+                  '-123456789012345678.90',
+                  '-123456789012345678.91',
+                ]
+              : [
+                  '0.0000150',
+                  '-0.0000005',
+                  '0.0000001',
+                  '0.0000000',
+                  '9999999999999999999999999999999.9999999',
+                  '-9999999999999999999999999999999.9999999',
+                  '-900719925.4740993',
+                  '-1234567890123.4567890',
+                  '-1234567890123.4567891',
+                ];
           const map = new Map(keys.map((key, index) => [decimal(key), index === 3 ? null : `value${index}`]));
           const expectedMap = Object.fromEntries(
             expectedKeys.map((key, index) => [key, index === 3 ? null : `value${index}`]),
@@ -266,6 +296,44 @@ describe('Arrow row materialization', () => {
             expected,
           );
         });
+
+        for (const [unscaledKeys, expectedKeys] of [
+          [
+            ['-99999999999999999999999999999999999999'],
+            [scale === 2 ? '-999999999999999999999999999999999999.99' : '-9999999999999999999999999999999.9999999'],
+          ],
+          [['-9007199254740993'], [scale === 2 ? '-90071992547409.93' : '-900719925.4740993']],
+          [
+            ['-12345678901234567890', '-12345678901234567891'],
+            scale === 2
+              ? ['-123456789012345678.90', '-123456789012345678.91']
+              : ['-1234567890123.4567890', '-1234567890123.4567891'],
+          ],
+        ]) {
+          it(`keeps negative Decimal128 map entries (${rowMode}, scale=${scale}, precision=${preservePrecision}, keys=${unscaledKeys})`, async () => {
+            const mapType = new arrow.Map_(
+              new arrow.Field(
+                'entries',
+                new arrow.Struct<{ key: arrow.Decimal; value: arrow.Utf8 }>([
+                  new arrow.Field('key', new arrow.Decimal(scale, 38, 128), false),
+                  new arrow.Field('value', new arrow.Utf8()),
+                ]),
+              ),
+            );
+            const columns: Column[] = [
+              {
+                field: new arrow.Field('map', mapType),
+                thriftType: TTypeId.MAP_TYPE,
+                values: [new Map(unscaledKeys.map((key, index) => [decimal(key), `value${index}`]))],
+                expected: [Object.fromEntries(expectedKeys.map((key, index) => [key, `value${index}`]))],
+              },
+            ];
+            const [row] = await converterFor(columns, rowMode, preservePrecision).fetchNext({ limit: 100 });
+            const result = rowMode === 'array' ? row[0] : row.map;
+            expect(Object.keys(result)).to.have.length(unscaledKeys.length);
+            deepStrictEqual(result, columns[0].expected[0]);
+          });
+        }
       }
     }
 
