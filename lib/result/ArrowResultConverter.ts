@@ -482,8 +482,12 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       return result;
     }
     if (value instanceof MapRow) {
-      const result = value.toJSON();
-      // Map type consists of its key and value types. We need only value type here, key will be cast to string anyway
+      const keyType = fieldsMap.entries?.type.children.find((item) => item.name === 'key')?.type;
+      const result = DataType.isDecimal(keyType)
+        ? Object.fromEntries(
+            Array.from(value, ([key, item]) => [bigNumDecimalToString(bigNumToBigInt(key), keyType.scale), item]),
+          )
+        : value.toJSON();
       const valueField = fieldsMap.entries?.type.children.find((item) => item.name === 'value');
       for (const key of Object.keys(result)) {
         result[key] = this.convertArrowTypes(

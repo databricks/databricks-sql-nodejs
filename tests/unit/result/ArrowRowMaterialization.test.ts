@@ -215,6 +215,60 @@ describe('Arrow row materialization', () => {
       );
     });
 
+    for (const scale of [2, 7]) {
+      for (const preservePrecision of [false, true]) {
+        it(`preserves Decimal128 map keys (${rowMode}, scale=${scale}, precision=${preservePrecision})`, async () => {
+          const mapType = new arrow.Map_(
+            new arrow.Field(
+              'entries',
+              new arrow.Struct<{ key: arrow.Decimal; value: arrow.Utf8 }>([
+                new arrow.Field('key', new arrow.Decimal(scale, 38, 128), false),
+                new arrow.Field('value', new arrow.Utf8()),
+              ]),
+            ),
+          );
+          const keys = ['150', '-5', '1', '0', '99999999999999999999999999999999999999'];
+          const expectedKeys =
+            scale === 2
+              ? ['1.50', '-0.05', '0.01', '0.00', '999999999999999999999999999999999999.99']
+              : ['0.0000150', '-0.0000005', '0.0000001', '0.0000000', '9999999999999999999999999999999.9999999'];
+          const map = new Map(keys.map((key, index) => [decimal(key), index === 3 ? null : `value${index}`]));
+          const expectedMap = Object.fromEntries(
+            expectedKeys.map((key, index) => [key, index === 3 ? null : `value${index}`]),
+          );
+          const columns: Column[] = [
+            {
+              field: new arrow.Field('map', mapType),
+              thriftType: TTypeId.MAP_TYPE,
+              values: [map, new Map(), null],
+              expected: [expectedMap, {}, null],
+            },
+            {
+              field: new arrow.Field('nested', new arrow.List(new arrow.Field('element', mapType))),
+              thriftType: TTypeId.ARRAY_TYPE,
+              values: [[map], [], null],
+              expected: [[expectedMap], [], null],
+            },
+          ];
+          const expected = [0, 1, 2].map((rowIndex) =>
+            rowMode === 'array'
+              ? columns.map((column) => column.expected[rowIndex])
+              : Object.fromEntries(columns.map((column) => [column.field.name, column.expected[rowIndex]])),
+          );
+          const converter = converterFor(columns, rowMode, preservePrecision);
+          deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
+          const batch = arrow.tableFromIPC(ipc(columns)).batches[0];
+          const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
+          deepStrictEqual(
+            rowMode === 'array'
+              ? legacyRows.map((row: any) => columns.map((column) => row[column.field.name]))
+              : legacyRows,
+            expected,
+          );
+        });
+      }
+    }
+
     for (const preservePrecision of [false, true]) {
       it(`preserves scalar values, types and nulls (${rowMode}, precision=${preservePrecision})`, async () => {
         const timestamp = new Date('2026-01-02T03:04:05.000Z');
