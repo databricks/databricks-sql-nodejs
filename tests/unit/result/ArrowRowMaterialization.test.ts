@@ -142,22 +142,43 @@ describe('Arrow row materialization', () => {
         thriftType: TTypeId.DECIMAL_TYPE,
         values: unscaled.map((value) => (value === null ? null : decimal(value))),
         expected: unscaled.map((value) => (value === null ? null : Number(value) / 10 ** scale)),
+        precise: unscaled.map((value) => {
+          if (value === null) {
+            return null;
+          }
+          const integer = BigInt(value);
+          if (scale <= 0) {
+            return integer.toString();
+          }
+          const negative = integer < BigInt(0);
+          const magnitude = negative ? -integer : integer;
+          const divisor = BigInt(10) ** BigInt(scale);
+          const fraction = (magnitude % divisor).toString().padStart(scale, '0');
+          return `${negative ? '-' : ''}${magnitude / divisor}.${fraction}`;
+        }),
       }));
-      const converter = converterFor(columns, rowMode);
-      const expected = unscaled.map((value, rowIndex) =>
-        rowMode === 'array'
-          ? columns.map((column) => column.expected[rowIndex])
-          : Object.fromEntries(columns.map((column) => [column.field.name, column.expected[rowIndex]])),
-      );
-      deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
-      const batch = arrow.tableFromIPC(ipc(columns)).batches[0];
-      deepStrictEqual((converter as any).getRows(batch.slice(3, 15), 8), expected.slice(3, 11));
-      const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
-      deepStrictEqual(
-        rowMode === 'array'
-          ? legacyRows.map((row: any) => columns.map((column) => row[column.field.name]))
-          : legacyRows,
-        expected,
+      await Promise.all(
+        [false, true].map(async (preserveBigNumericPrecision) => {
+          const converter = converterFor(columns, rowMode, preserveBigNumericPrecision);
+          const expected = unscaled.map((value, rowIndex) => {
+            const values = columns.map((column) =>
+              preserveBigNumericPrecision ? column.precise![rowIndex] : column.expected[rowIndex],
+            );
+            return rowMode === 'array'
+              ? values
+              : Object.fromEntries(columns.map((column, index) => [column.field.name, values[index]]));
+          });
+          deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
+          const batch = arrow.tableFromIPC(ipc(columns)).batches[0];
+          deepStrictEqual((converter as any).getRows(batch.slice(3, 15), 8), expected.slice(3, 11));
+          const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
+          deepStrictEqual(
+            rowMode === 'array'
+              ? legacyRows.map((row: any) => columns.map((column) => row[column.field.name]))
+              : legacyRows,
+            expected,
+          );
+        }),
       );
     });
 

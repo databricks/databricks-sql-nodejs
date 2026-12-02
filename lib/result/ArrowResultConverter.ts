@@ -179,6 +179,7 @@ function formatDayTimeFromTotal(totalNanos: bigint): string {
  * e.g. unscaled `1234567890` / scale `5` → `"12345.67890"`. Used by the
  * precision-preserving path so high-precision DECIMALs survive the round-trip
  * instead of being flattened to an IEEE-754 double.
+ * Arrow's `bigNumToBigInt` returns a decimal string for Decimal128 despite its `bigint` typing; normalize first.
  */
 export function bigNumDecimalToString(value: bigint | string, scale: number): string {
   const unscaled = BigInt(value);
