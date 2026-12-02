@@ -180,7 +180,8 @@ function formatDayTimeFromTotal(totalNanos: bigint): string {
  * precision-preserving path so high-precision DECIMALs survive the round-trip
  * instead of being flattened to an IEEE-754 double.
  */
-export function bigNumDecimalToString(unscaled: bigint, scale: number): string {
+export function bigNumDecimalToString(value: bigint | string, scale: number): string {
+  const unscaled = BigInt(value);
   if (scale <= 0) {
     return unscaled.toString();
   }

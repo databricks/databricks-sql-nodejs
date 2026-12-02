@@ -693,4 +693,67 @@ describe('Arrow row materialization', () => {
       });
     });
   }
+
+  for (const rowMode of ['object', 'array'] as const) {
+    for (const [unscaled, exact] of [
+      ['-9007199254740993', '-90071992547409.93'],
+      ['-12345678901234567891', '-123456789012345678.91'],
+      ['-12345678901234567892', '-123456789012345678.92'],
+      ['-99999999999999999999999999999999999999', '-999999999999999999999999999999999999.99'],
+    ]) {
+      it(`preserves exact top-level and nested Decimal128 ${unscaled} (${rowMode})`, async () => {
+        const amount = new arrow.Decimal(2, 38, 128);
+        const positive = unscaled.slice(1);
+        const array = new arrow.List(new arrow.Field('element', amount));
+        const columns: Column[] = [
+          {
+            field: new arrow.Field('amount', amount),
+            thriftType: TTypeId.DECIMAL_TYPE,
+            values: [decimal(unscaled), decimal(positive), null],
+            expected: [exact, exact.slice(1), null],
+          },
+          {
+            field: new arrow.Field('integer', new arrow.Decimal(0, 38, 128)),
+            thriftType: TTypeId.DECIMAL_TYPE,
+            values: [decimal(unscaled), decimal(positive), null],
+            expected: [unscaled, positive, null],
+          },
+          {
+            field: new arrow.Field('array', array),
+            thriftType: TTypeId.ARRAY_TYPE,
+            values: [[decimal(unscaled), null], [decimal(positive)], null],
+            expected: [[exact, null], [exact.slice(1)], null],
+          },
+          {
+            field: new arrow.Field(
+              'struct',
+              new arrow.Struct([new arrow.Field('amount', amount), new arrow.Field('items', array)]),
+            ),
+            thriftType: TTypeId.STRUCT_TYPE,
+            values: [
+              { amount: decimal(unscaled), items: [decimal(unscaled), null] },
+              { amount: null, items: [] },
+              null,
+            ],
+            expected: [{ amount: exact, items: [exact, null] }, { amount: null, items: [] }, null],
+          },
+        ];
+        const converter = converterFor(columns, rowMode, true);
+        const expected = [0, 1, 2].map((rowIndex) =>
+          rowMode === 'array'
+            ? columns.map((column) => column.expected[rowIndex])
+            : Object.fromEntries(columns.map((column) => [column.field.name, column.expected[rowIndex]])),
+        );
+        deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
+        const table = arrow.tableFromIPC(ipc(columns));
+        const legacyRows = (converter as any).getObjectRows(table.schema, table.toArray());
+        deepStrictEqual(
+          rowMode === 'array'
+            ? legacyRows.map((row: any) => columns.map((column) => row[column.field.name]))
+            : legacyRows,
+          expected,
+        );
+      });
+    }
+  }
 });
