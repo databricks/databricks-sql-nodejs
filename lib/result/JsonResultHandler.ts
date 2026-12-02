@@ -29,6 +29,9 @@ export default class JsonResultHandler implements IResultsProvider<Array<any>> {
   }
 
   public async hasMore() {
+    if (this.schema.length === 0) {
+      return false;
+    }
     return this.source.hasMore();
   }
 
