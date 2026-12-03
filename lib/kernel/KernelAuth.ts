@@ -542,10 +542,8 @@ export function buildKernelHttpOptions(options: ConnectionOptions): KernelHttpOp
   // Per-connection socket read timeout (ms). The public `socketTimeout`
   // ConnectionOption maps onto the kernel napi `socketTimeoutMs`
   // (kernel `HttpConfig::request_timeout` / reqwest `Client::timeout`).
-  // Only forward a POSITIVE value: `socketTimeout: 0` means "disabled / wait
-  // indefinitely" on the Thrift path, but forwarding `0` would make reqwest
-  // time out immediately, so we omit it and let the kernel keep its (large)
-  // default — preserving the "effectively no idle timeout" semantics.
+  // Only forward a POSITIVE value: `socketTimeout: 0` disables the Thrift
+  // timeout, while the kernel uses its default timeout for zero or omission.
   if (typeof socketTimeout === 'number' && socketTimeout > 0) {
     http.socketTimeoutMs = socketTimeout;
   }
