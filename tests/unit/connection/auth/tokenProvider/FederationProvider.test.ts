@@ -493,6 +493,27 @@ describe('FederationProvider', () => {
       await federationProvider.getToken();
       expect(fetchStub.callCount).to.equal(1);
     });
+
+    it('should fall back to the exchanged JWT exp claim when the response has no expires_in', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+
+      const expSeconds = Math.floor(Date.now() / 1000) + 45 * 60;
+      const exchangedJwt = createJWT({ iss: 'https://my-workspace.cloud.databricks.com', exp: expSeconds });
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: exchangedJwt, token_type: 'Bearer' },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token = await federationProvider.getToken();
+
+      expect(token.expiresAt).to.exist;
+      expect(token.expiresAt!.getTime()).to.equal(expSeconds * 1000);
+    });
   });
 
   describe('getName', () => {
