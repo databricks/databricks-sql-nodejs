@@ -68,15 +68,18 @@ describe('native staging close', () => {
       );
       await within(polling, 'the status poll');
       const started = Date.now();
-      await session.close();
+      await within(session.close(), 'the session close');
       expect(Date.now() - started).to.be.lessThan(1000);
       expect(await within(executing, 'the statement failure')).to.be.instanceOf(Error);
     } finally {
-      await session.close();
-      server.closeAllConnections();
-      await new Promise<void>((resolve) => {
-        server.close(() => resolve());
-      });
+      try {
+        await within(session.close(), 'the session close');
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => {
+          server.close(() => resolve());
+        });
+      }
     }
   });
 });
