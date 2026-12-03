@@ -152,13 +152,20 @@ export default class FederationProvider implements ITokenProvider {
       return this.exchangePromise;
     }
 
-    this.exchangeSubjectToken = token.accessToken;
-    this.exchangePromise = this.exchangeAndCache(token).finally(() => {
-      this.exchangePromise = null;
-      this.exchangeSubjectToken = null;
+    const exchange = this.exchangeAndCache(token);
+    const tracked = exchange.finally(() => {
+      // Clear only our own reference: a newer exchange (e.g. started for a
+      // different subject token while this one was in flight) may already be
+      // tracked, and clearing its reference would cause duplicate exchanges.
+      if (this.exchangePromise === tracked) {
+        this.exchangePromise = null;
+        this.exchangeSubjectToken = null;
+      }
     });
+    this.exchangeSubjectToken = token.accessToken;
+    this.exchangePromise = tracked;
 
-    return this.exchangePromise;
+    return tracked;
   }
 
   getName(): string {
@@ -223,7 +230,12 @@ export default class FederationProvider implements ITokenProvider {
   private async exchangeAndCache(token: Token): Promise<Token> {
     try {
       const exchanged = await this.exchangeToken(token);
-      this.cachedExchange = { subjectToken: token.accessToken, token: exchanged };
+      // Write the cache only while this exchange is still the tracked one for
+      // its subject: a late-settling exchange whose subject was superseded by
+      // a newer one must not evict the newer subject's cached entry.
+      if (this.exchangeSubjectToken === token.accessToken) {
+        this.cachedExchange = { subjectToken: token.accessToken, token: exchanged };
+      }
       return exchanged;
     } catch (error) {
       if (this.returnOriginalTokenOnFailure) {
