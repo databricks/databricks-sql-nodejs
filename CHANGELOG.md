@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- With token federation enabled, the exchanged token is now cached and reused until it nears expiry or the subject token changes, instead of exchanging a new token on every request.
+- With token federation enabled, the exchanged token is now cached and reused until it nears expiry or the subject token changes, instead of exchanging a new token on every request. When the exchange fails, the original token is served from a cache for up to 5 minutes and the exchange is retried at most that often.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
 - Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
 - Release completed Thrift CloudFetch body-reader listeners so idle connections do not retain downloaded result buffers.

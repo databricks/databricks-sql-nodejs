@@ -407,7 +407,27 @@ describe('FederationProvider', () => {
       expect(tokenB.accessToken).to.equal('exchanged-b');
     });
 
-    it('should retry the exchange after a failure instead of caching it', async () => {
+    it('should cache the fallback after a failed exchange and not re-attempt immediately', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = sinon
+        .stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>()
+        .resolves(buildFakeResponse({ ok: false, status: 400, statusText: 'Bad Request', text: 'invalid_grant' }));
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      // First call falls back to the original token.
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal(foreignJwt);
+      expect(fetchStub.callCount).to.equal(1);
+
+      // The refusal is cached: the second call makes no new exchange.
+      const token2 = await federationProvider.getToken();
+      expect(token2.accessToken).to.equal(foreignJwt);
+      expect(fetchStub.callCount).to.equal(1);
+    });
+
+    it('should re-attempt the exchange after the fallback retry interval', async () => {
       const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
       const baseProvider = new MockTokenProvider(foreignJwt);
       const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
@@ -423,15 +443,83 @@ describe('FederationProvider', () => {
       );
       setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
 
-      // First call falls back to the original token; nothing is cached.
       const token1 = await federationProvider.getToken();
       expect(token1.accessToken).to.equal(foreignJwt);
       expect(fetchStub.callCount).to.equal(1);
 
-      // The next call re-attempts the exchange.
+      // Just before the 5-minute retry interval the fallback is still cached.
+      clock.tick(4 * 60 * 1000);
+      const token2 = await federationProvider.getToken();
+      expect(token2.accessToken).to.equal(foreignJwt);
+      expect(fetchStub.callCount).to.equal(1);
+
+      // At the interval the exchange is re-attempted and succeeds.
+      clock.tick(1 * 60 * 1000);
+      const token3 = await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token3.accessToken).to.equal('exchanged-later');
+    });
+
+    it('should re-attempt the exchange when the subject token changes after a fallback', async () => {
+      const foreignJwt1 = createJWT({ iss: 'https://idp.example.com', sub: 'a' });
+      const foreignJwt2 = createJWT({ iss: 'https://idp.example.com', sub: 'b' });
+      const baseProvider = new MockTokenProvider(foreignJwt1);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub
+        .onFirstCall()
+        .resolves(buildFakeResponse({ ok: false, status: 400, statusText: 'Bad Request', text: 'invalid_grant' }));
+      fetchStub.onSecondCall().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-b', token_type: 'Bearer', expires_in: 3600 },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal(foreignJwt1);
+      expect(fetchStub.callCount).to.equal(1);
+
+      // A changed subject token bypasses the fallback cache and re-attempts.
+      baseProvider.tokenToReturn = new Token(foreignJwt2);
       const token2 = await federationProvider.getToken();
       expect(fetchStub.callCount).to.equal(2);
-      expect(token2.accessToken).to.equal('exchanged-later');
+      expect(token2.accessToken).to.equal('exchanged-b');
+      const secondBody = fetchStub.secondCall.args[1]!.body as string;
+      expect(secondBody).to.contain(encodeURIComponent(foreignJwt2));
+    });
+
+    it('should prefer a successful exchange over a cached fallback', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub
+        .onFirstCall()
+        .resolves(buildFakeResponse({ ok: false, status: 400, statusText: 'Bad Request', text: 'invalid_grant' }));
+      fetchStub.onSecondCall().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-after-failure', token_type: 'Bearer', expires_in: 3600 },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal(foreignJwt);
+      expect(fetchStub.callCount).to.equal(1);
+
+      // After the retry interval the exchange succeeds.
+      clock.tick(5 * 60 * 1000);
+      const token2 = await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token2.accessToken).to.equal('exchanged-after-failure');
+
+      // The success replaced the fallback: the next call uses the exchanged cache.
+      const token3 = await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token3.accessToken).to.equal('exchanged-after-failure');
     });
 
     it('should reject and retry on the next call when returnOriginalTokenOnFailure is false', async () => {
