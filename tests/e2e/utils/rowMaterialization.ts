@@ -5,6 +5,7 @@ import { InternalConnectionOptions } from '../../../lib/contracts/InternalConnec
 import config from './config';
 
 const largeInteger = BigInt('9007199254740993');
+const wideNegativeDecimal = '-123456789012345678.91';
 
 export default function rowMaterializationTests(useKernel: boolean) {
   describe(`Arrow row materialization (${useKernel ? 'kernel' : 'Thrift'})`, () => {
@@ -12,6 +13,7 @@ export default function rowMaterializationTests(useKernel: boolean) {
       for (const useArrowNativeTypes of [false, true]) {
         for (const preserveBigNumericPrecision of [false, true]) {
           it(`preserves values (${rowMode}, native=${useArrowNativeTypes}, precision=${preserveBigNumericPrecision})`, async () => {
+            const nativeTypes = useKernel || useArrowNativeTypes;
             const client = new DBSQLClient();
             const base = client.getConfig();
             client.getConfig = () => ({ ...base, useArrowNativeTypes });
@@ -33,6 +35,16 @@ export default function rowMaterializationTests(useKernel: boolean) {
                   IF(id = 1, NULL, CAST(300 AS SMALLINT)) AS small,
                   IF(id = 1, NULL, CAST(9007199254740993 AS BIGINT)) AS big,
                   IF(id = 1, NULL, CAST(1.25 AS DECIMAL(30,4))) AS dec,
+                  IF(id = 1, NULL, CAST('${wideNegativeDecimal}' AS DECIMAL(38,2))) AS negative_dec,
+                  ${
+                    nativeTypes
+                      ? `IF(id = 1, NULL, named_struct(
+                    'amount', CAST('${wideNegativeDecimal}' AS NUMERIC(38,2)),
+                    'items', array(CAST('${wideNegativeDecimal}' AS DEC(38,2)), NULL),
+                    'values', map('negative', CAST('${wideNegativeDecimal}' AS DECIMAL(38,2)), 'missing', NULL)
+                  )) AS nested_dec,`
+                      : ''
+                  }
                   IF(id = 1, NULL, CAST(1.25 AS FLOAT)) AS flt,
                   IF(id = 1, NULL, CAST(-2.5 AS DOUBLE)) AS dbl,
                   IF(id = 1, NULL, 'hello🌍') AS txt,
@@ -50,6 +62,10 @@ export default function rowMaterializationTests(useKernel: boolean) {
                 );
                 try {
                   const precise = preserveBigNumericPrecision;
+                  const defaultNegativeDecimal = nativeTypes
+                    ? Number('-12345678901234567891') / 100
+                    : Number(wideNegativeDecimal);
+                  const negativeDecimal = precise ? wideNegativeDecimal : defaultNegativeDecimal;
                   const values = {
                     id: 0,
                     b: true,
@@ -57,6 +73,16 @@ export default function rowMaterializationTests(useKernel: boolean) {
                     small: 300,
                     big: precise ? largeInteger : 9007199254740992,
                     dec: precise ? '1.2500' : 1.25,
+                    negative_dec: negativeDecimal,
+                    ...(nativeTypes
+                      ? {
+                          nested_dec: {
+                            amount: negativeDecimal,
+                            items: [negativeDecimal, null],
+                            values: { negative: negativeDecimal, missing: null },
+                          },
+                        }
+                      : {}),
                     flt: 1.25,
                     dbl: -2.5,
                     txt: 'hello🌍',

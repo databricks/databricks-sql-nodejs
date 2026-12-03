@@ -187,22 +187,47 @@ describe('Arrow row materialization', () => {
         thriftType: TTypeId.DECIMAL_TYPE,
         values: unscaled.map((value) => (value === null ? null : decimal(value))),
         expected: unscaled.map((value) => (value === null ? null : Number(value) / 10 ** scale)),
+        precise:
+          scale < 0
+            ? undefined
+            : unscaled.map((value) => {
+                if (value === null) {
+                  return null;
+                }
+                const integer = BigInt(value);
+                if (scale === 0) {
+                  return integer.toString();
+                }
+                const negative = integer < BigInt(0);
+                const magnitude = negative ? -integer : integer;
+                const divisor = BigInt(10) ** BigInt(scale);
+                const fraction = (magnitude % divisor).toString().padStart(scale, '0');
+                return `${negative ? '-' : ''}${magnitude / divisor}.${fraction}`;
+              }),
       }));
-      const converter = converterFor(columns, rowMode);
-      const expected = unscaled.map((value, rowIndex) =>
-        rowMode === 'array'
-          ? columns.map((column) => column.expected[rowIndex])
-          : Object.fromEntries(columns.map((column) => [column.field.name, column.expected[rowIndex]])),
-      );
-      deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
-      const batch = arrow.tableFromIPC(ipc(columns)).batches[0];
-      deepStrictEqual((converter as any).getRows(batch.slice(3, 15), 8), expected.slice(3, 11));
-      const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
-      deepStrictEqual(
-        rowMode === 'array'
-          ? legacyRows.map((row: any) => columns.map((column) => row[column.field.name]))
-          : legacyRows,
-        expected,
+      await Promise.all(
+        [false, true].map(async (preserveBigNumericPrecision) => {
+          const modeColumns = columns.filter((column) => !preserveBigNumericPrecision || column.field.type.scale >= 0);
+          const converter = converterFor(modeColumns, rowMode, preserveBigNumericPrecision);
+          const expected = unscaled.map((value, rowIndex) => {
+            const values = modeColumns.map((column) =>
+              preserveBigNumericPrecision ? column.precise![rowIndex] : column.expected[rowIndex],
+            );
+            return rowMode === 'array'
+              ? values
+              : Object.fromEntries(modeColumns.map((column, index) => [column.field.name, values[index]]));
+          });
+          deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
+          const batch = arrow.tableFromIPC(ipc(modeColumns)).batches[0];
+          deepStrictEqual((converter as any).getRows(batch.slice(3, 15), 8), expected.slice(3, 11));
+          const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
+          deepStrictEqual(
+            rowMode === 'array'
+              ? legacyRows.map((row: any) => modeColumns.map((column) => row[column.field.name]))
+              : legacyRows,
+            expected,
+          );
+        }),
       );
     });
 
@@ -446,9 +471,9 @@ describe('Arrow row materialization', () => {
           {
             field: new arrow.Field('decimal', new arrow.Decimal(4, 38, 128)),
             thriftType: TTypeId.DECIMAL_TYPE,
-            values: [decimal('90071992547409931234'), null, decimal('-12500')],
-            expected: [Number(BigInt('90071992547409931234')) / 10000, null, -1.25],
-            precise: ['9007199254740993.1234', null, '-1.2500'],
+            values: [decimal('90071992547409931234'), null, decimal('-12345678901234567891')],
+            expected: [Number(BigInt('90071992547409931234')) / 10000, null, -1234567890123456.8],
+            precise: ['9007199254740993.1234', null, '-1234567890123456.7891'],
           },
           {
             field: new arrow.Field('text', new arrow.Utf8()),
@@ -671,10 +696,10 @@ describe('Arrow row materialization', () => {
         name: 'DECIMAL',
         type: () => new arrow.Decimal(4, 38, 128),
         thriftType: TTypeId.DECIMAL_TYPE,
-        values: [decimal('90071992547409931234'), decimal('-12500'), decimal('0')],
-        expected: ['9007199254740993.1234', '-1.2500', '0.0000'],
+        values: [decimal('90071992547409931234'), decimal('-12345678901234567891'), decimal('0')],
+        expected: ['9007199254740993.1234', '-1234567890123456.7891', '0.0000'],
         // Dictionary decimals retain the legacy unscaled string representation.
-        dictionaryExpected: ['90071992547409931234', '-12500', '0'],
+        dictionaryExpected: ['90071992547409931234', '-12345678901234567891', '0'],
       },
     ]) {
       for (const dictionaryEncoded of [false, true]) {
