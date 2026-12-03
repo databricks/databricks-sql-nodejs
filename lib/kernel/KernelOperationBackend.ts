@@ -84,7 +84,7 @@ export type KernelOperationStatement = KernelStatementHandle & Partial<KernelSta
  * (`KernelResultsProvider` → `ArrowResultConverter` → `ResultSlicer`) consumes
  * either interchangeably.
  */
-type KernelFetchHandle = Pick<KernelStatement, 'fetchNextBatch' | 'schema'>;
+type KernelFetchHandle = Pick<KernelStatement, 'fetchNextBatch' | 'schema' | 'isVolumeOperation'>;
 
 /**
  * The rich operation-status surface the kernel exposes on a terminal sync
@@ -170,6 +170,8 @@ export interface KernelOperationBackendOptions {
   id?: string;
   /** Row shape returned by `fetchChunk`; defaults to `'object'`. */
   rowMode?: RowMode;
+  /** Whether the statement ran with Volume options. */
+  volume?: boolean;
 }
 
 export default class KernelOperationBackend implements IOperationBackend {
@@ -207,6 +209,8 @@ export default class KernelOperationBackend implements IOperationBackend {
 
   private readonly rowMode?: RowMode;
 
+  private readonly volume: boolean;
+
   private resultSlicer?: ResultSlicer<any>;
 
   private resultsProvider?: KernelResultsProvider;
@@ -236,6 +240,7 @@ export default class KernelOperationBackend implements IOperationBackend {
     context,
     id,
     rowMode,
+    volume,
   }: KernelOperationBackendOptions) {
     // Exactly one of the three handle kinds must be supplied.
     const providedCount =
@@ -250,6 +255,7 @@ export default class KernelOperationBackend implements IOperationBackend {
     this.asyncStatement = asyncStatement;
     this.cancellableExecution = cancellableExecution;
     this.blockingStatement = statement;
+    this.volume = volume ?? false;
     // Lifecycle surface. The async/metadata handles expose both cancel/close.
     // The sync-execute path uses a composite: `cancel()` always routes to the
     // cancellable execution (lock-free, interrupts a running `result()`
@@ -328,6 +334,9 @@ export default class KernelOperationBackend implements IOperationBackend {
       return [];
     }
     try {
+      if (await this.transferredVolume()) {
+        return [];
+      }
       const slicer = await this.getResultSlicer();
       if (isClosed?.()) {
         return [];
@@ -338,9 +347,20 @@ export default class KernelOperationBackend implements IOperationBackend {
     }
   }
 
+  /**
+   * The kernel ran the transfer of a Volume result inside execute. As on
+   * Thrift, which reads the instruction row to run it, such a result has no rows.
+   */
+  private async transferredVolume(): Promise<boolean> {
+    return this.volume && (await this.getFetchHandle()).isVolumeOperation;
+  }
+
   public async hasMore(): Promise<boolean> {
     failIfNotActive(this.lifecycle);
     try {
+      if (await this.transferredVolume()) {
+        return false;
+      }
       // `hasMore()` prefetches the next batch, so it fails like `fetchChunk()`.
       const slicer = await this.getResultSlicer();
       return await slicer.hasMore();

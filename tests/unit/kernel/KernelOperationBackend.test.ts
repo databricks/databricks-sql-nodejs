@@ -55,6 +55,8 @@ class StatementStub {
 
   public closed = false;
 
+  public isVolumeOperation = false;
+
   constructor(schemaIpc: Buffer, batches: Buffer[]) {
     this.schemaIpc = schemaIpc;
     this.batches = [...batches];
@@ -258,6 +260,15 @@ describe('KernelOperationBackend — M0 datatype round-trip via napi → ArrowRe
       }
     });
   }
+
+  it('returns no rows for a Volume result run with the Volume options', async () => {
+    const schema = new Schema([new Field('operation', new Utf8(), true)]);
+    const stub = new StatementStub(ipcSchemaOnly(schema), [ipcFromColumns(schema, { operation: ['GET'] })]);
+    stub.isVolumeOperation = true;
+    const backend = new KernelOperationBackend({ statement: stub, context: new ClientContextStub(), volume: true });
+    expect(await backend.hasMore()).to.equal(false);
+    expect(await backend.fetchChunk({ limit: 10 })).to.deep.equal([]);
+  });
 
   it('preserves decimal qualifiers for a schema-only result with zero scale', async () => {
     const schema = new Schema([new Field('amount', new Decimal(0, 38, 128), true)]);
