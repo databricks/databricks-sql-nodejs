@@ -388,23 +388,75 @@ describe('FederationProvider', () => {
       }
       expect(resolvers.length).to.equal(2);
 
-      // A settles after B's exchange has already been started.
-      resolvers[0](
-        buildFakeResponse({ ok: true, body: { access_token: 'exchanged-a', token_type: 'Bearer', expires_in: 3600 } }),
-      );
+      // Settle B first, then A: if the cache-write guard were missing, A's
+      // stale write would land last and evict B's entry, and the final B call
+      // would re-exchange instead of hitting the cache.
       resolvers[1](
         buildFakeResponse({ ok: true, body: { access_token: 'exchanged-b', token_type: 'Bearer', expires_in: 3600 } }),
+      );
+      resolvers[0](
+        buildFakeResponse({ ok: true, body: { access_token: 'exchanged-a', token_type: 'Bearer', expires_in: 3600 } }),
       );
 
       expect((await promiseA).accessToken).to.equal('exchanged-a');
       expect((await promiseB).accessToken).to.equal('exchanged-b');
       expect(fetchStub.callCount).to.equal(2);
 
-      // A's late settlement must neither clear B's in-flight reference nor
-      // evict B's cached entry: the next B call reuses the cache.
+      // A's late settlement must not have evicted B's cached entry: the next
+      // B call reuses the cache.
       const tokenB = await federationProvider.getToken();
       expect(fetchStub.callCount).to.equal(2);
       expect(tokenB.accessToken).to.equal('exchanged-b');
+    });
+
+    it('should let later callers join the in-flight exchange when an older one settles first', async () => {
+      const jwtA = createJWT({ iss: 'https://idp.example.com', sub: 'a' });
+      const jwtB = createJWT({ iss: 'https://idp.example.com', sub: 'b' });
+      const baseProvider = new MockTokenProvider(jwtA);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+
+      const resolvers: Array<(response: nodeFetch.Response) => void> = [];
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub.callsFake(
+        () =>
+          new Promise<nodeFetch.Response>((resolve) => {
+            resolvers.push(resolve);
+          }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      // Start an exchange for subject A, then switch the subject to B and
+      // start a second exchange while A is still in flight.
+      const promiseA = federationProvider.getToken();
+      baseProvider.tokenToReturn = new Token(jwtB);
+      const promiseB = federationProvider.getToken();
+
+      // Let the microtask chain reach the fetch stub for both exchanges.
+      for (let i = 0; i < 10 && resolvers.length < 2; i += 1) {
+        await clock.tickAsync(0);
+      }
+      expect(resolvers.length).to.equal(2);
+
+      // Settle A while B's exchange is still in flight, and let A's settlement
+      // (including its cleanup) fully run before the next call.
+      resolvers[0](
+        buildFakeResponse({ ok: true, body: { access_token: 'exchanged-a', token_type: 'Bearer', expires_in: 3600 } }),
+      );
+      await clock.tickAsync(0);
+
+      // A's settlement must not clear B's in-flight reference: a later B call
+      // joins the existing exchange instead of starting a duplicate.
+      const promiseB2 = federationProvider.getToken();
+      await clock.tickAsync(0);
+
+      resolvers[1](
+        buildFakeResponse({ ok: true, body: { access_token: 'exchanged-b', token_type: 'Bearer', expires_in: 3600 } }),
+      );
+
+      expect((await promiseA).accessToken).to.equal('exchanged-a');
+      expect((await promiseB).accessToken).to.equal('exchanged-b');
+      expect((await promiseB2).accessToken).to.equal('exchanged-b');
+      expect(fetchStub.callCount).to.equal(2);
     });
 
     it('should cache the fallback after a failed exchange and not re-attempt immediately', async () => {
