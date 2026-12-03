@@ -90,12 +90,19 @@ export default interface IOperation {
   hasMoreRows(): Promise<boolean>;
 
   /**
-   * Fetch schema
+   * Fetch schema; returns null when hasResultSet is false or no schema is available.
+   * Statements without output columns return { columns: [] } on kernel.
+   * Behavior change: Thrift also returns { columns: [] } when Arrow metadata
+   * has no fields, replacing its `Result STRING` placeholder. Check columns.length
+   * before accessing columns[0]. Without Arrow metadata (arrowEnabled: false or
+   * older protocols), Thrift retains the placeholder.
+   * The deprecated getMetadata() retains the Thrift wire schema unchanged.
    */
   getSchema(options?: GetSchemaOptions): Promise<TTableSchema | null>;
 
   /**
    * Fetch result-set metadata in the backend-neutral `ResultMetadata` shape.
+   * Its schema follows the same column normalization as getSchema().
    * Prefer this over the Thrift-shaped surface for new code.
    */
   getResultMetadata(): Promise<ResultMetadata>;

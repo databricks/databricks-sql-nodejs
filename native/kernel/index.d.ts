@@ -1266,13 +1266,14 @@ export interface NamedTypedValueInput {
 export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null): Promise<Connection>
 
 /**
- * Programmatic HTTP/HTTPS proxy configuration, mirroring the kernel's
+ * Programmatic HTTP/HTTPS/SOCKS proxy configuration, mirroring the kernel's
  * internal [`ProxyConfig`]. Supplied as a structured object rather than a
  * flattened URL so credentials never have to be percent-encoded into the URL
  * and the bypass-host list can be expressed.
  *
  * - `url` — proxy endpoint, e.g. `"http://proxy.corp.example.com:8080"`. Must
- *   use the `http://` or `https://` scheme.
+ *   use the `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://` or
+ *   `socks5h://` scheme.
  * - `username` / `password` — optional proxy basic-auth, applied via
  *   `reqwest`'s `Proxy::basic_auth` (not embedded in the URL).
  * - `bypassHosts` — optional comma-separated host/domain list that should

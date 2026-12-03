@@ -244,7 +244,7 @@ export interface KernelHttpOptions {
 }
 
 /**
- * HTTP(S) proxy forwarded to the napi binding's `ConnectionOptions.proxy`
+ * HTTP(S) or SOCKS proxy forwarded to the napi binding's `ConnectionOptions.proxy`
  * (kernel `ProxyConfig`). The public `ConnectionOptions.proxy` is the
  * Thrift-shaped `{protocol, host, port, auth}`; `buildKernelProxyOptions`
  * maps it onto the kernel's structured proxy input — `url` composed from
@@ -827,9 +827,9 @@ export function buildKernelTelemetryOptions(
  * credentials); `auth.{username,password}` are forwarded as separate
  * basic-auth fields (the kernel applies them via reqwest `Proxy::basic_auth`),
  * avoiding any URL percent-encoding footgun. The `noProxy` host list (a driver
- * option, not on the published `.d.ts`) is forwarded as `bypassHosts`. The
- * kernel accepts only `http://` / `https://`; a SOCKS protocol surfaces a clear
- * kernel error at connect (reqwest SOCKS support is not compiled in).
+ * option, not on the published `.d.ts`) is forwarded as `bypassHosts`.
+ * `socks` becomes `socks5h` (proxy-side DNS, as on Thrift); the kernel
+ * rejects bare `socks://`. Other protocols pass through verbatim.
  */
 export function buildKernelProxyOptions(options: ConnectionOptions): KernelProxyOptions {
   const { proxy } = options;
@@ -837,8 +837,9 @@ export function buildKernelProxyOptions(options: ConnectionOptions): KernelProxy
     return {};
   }
   const { noProxy } = options as ConnectionOptions & { noProxy?: string };
+  const protocol = proxy.protocol === 'socks' ? 'socks5h' : proxy.protocol;
   const out: NonNullable<KernelProxyOptions['proxy']> = {
-    url: `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+    url: `${protocol}://${proxy.host}:${proxy.port}`,
   };
   if (proxy.auth?.username !== undefined) out.username = proxy.auth.username;
   if (proxy.auth?.password !== undefined) out.password = proxy.auth.password;
