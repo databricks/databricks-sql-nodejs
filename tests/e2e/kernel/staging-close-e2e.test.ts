@@ -6,6 +6,21 @@ import DBSQLClient from '../../../lib/DBSQLClient';
 import DBSQLSession from '../../../lib/DBSQLSession';
 import KernelSessionBackend from '../../../lib/kernel/KernelSessionBackend';
 
+// Bounded so a missed step fails the test and the cleanup still runs.
+async function within<T>(promise: Promise<T>, step: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${step} took over 3s`)), 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 describe('native staging close', () => {
   const native = tryGetKernelNative();
   if (native === undefined) {
@@ -51,11 +66,11 @@ describe('native staging close', () => {
         },
         (error) => error,
       );
-      await polling;
+      await within(polling, 'the status poll');
       const started = Date.now();
       await session.close();
       expect(Date.now() - started).to.be.lessThan(1000);
-      expect(await executing).to.be.instanceOf(Error);
+      expect(await within(executing, 'the statement failure')).to.be.instanceOf(Error);
     } finally {
       await session.close();
       server.closeAllConnections();

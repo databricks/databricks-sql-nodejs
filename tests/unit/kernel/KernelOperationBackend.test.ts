@@ -270,6 +270,14 @@ describe('KernelOperationBackend — M0 datatype round-trip via napi → ArrowRe
     expect(await backend.fetchChunk({ limit: 10 })).to.deep.equal([]);
   });
 
+  it('returns the rows of a non-Volume result run with the Volume options', async () => {
+    const schema = new Schema([new Field('id', new Utf8(), true)]);
+    const stub = new StatementStub(ipcSchemaOnly(schema), [ipcFromColumns(schema, { id: ['1'] })]);
+    stub.isVolumeOperation = false;
+    const backend = new KernelOperationBackend({ statement: stub, context: new ClientContextStub(), volume: true });
+    expect(await backend.fetchChunk({ limit: 10 })).to.deep.equal([{ id: '1' }]);
+  });
+
   it('preserves decimal qualifiers for a schema-only result with zero scale', async () => {
     const schema = new Schema([new Field('amount', new Decimal(0, 38, 128), true)]);
     const backend = new KernelOperationBackend({

@@ -1,5 +1,4 @@
-import { constants } from 'node:os';
-import { getSystemErrorName } from 'node:util';
+import { getSystemErrorMap } from 'node:util';
 import HiveDriverError from '../errors/HiveDriverError';
 import AuthenticationError from '../errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../errors/OperationStateError';
@@ -133,6 +132,7 @@ function toStagingTransferError(mapped: ErrorWithSqlState): ErrorWithSqlState {
   const metadata = mapped.kernelMetadata;
   if (metadata?.errorCode && STAGING_ERROR_CODES.has(metadata.errorCode)) {
     const staging = new StagingError(mapped.message);
+    if (mapped.sqlState !== undefined) defineErrorMetadata(staging, 'sqlState', mapped.sqlState);
     if (metadata) defineErrorMetadata(staging, 'kernelMetadata', metadata);
     if ('cause' in mapped) defineErrorMetadata(staging, 'cause', mapped.cause);
     return staging;
@@ -346,13 +346,14 @@ export function decodeNapiKernelError(err: unknown): Error {
       typeof envelope.localOsError === 'number' && Number.isSafeInteger(envelope.localOsError)
         ? envelope.localOsError
         : undefined;
-    const systemCode = process.platform !== 'win32' && raw ? getSystemErrorName(-Math.abs(raw)) : undefined;
-    const localCode =
-      systemCode && systemCode in constants.errno ? systemCode : kindCodes[envelope.localErrorKind] ?? 'EIO';
+    // Node fs errors carry libuv error numbers, which differ from the OS codes on Windows.
+    const systemErrors = getSystemErrorMap();
+    const systemCode = process.platform !== 'win32' && raw ? systemErrors.get(-Math.abs(raw))?.[0] : undefined;
+    const localCode = systemCode ?? kindCodes[envelope.localErrorKind] ?? 'EIO';
     // Shaped like a Node fs error, which carries no sqlState.
     jsErr = Object.assign(new Error(msg), {
       code: localCode,
-      errno: -(constants.errno as Record<string, number>)[localCode],
+      errno: [...systemErrors].find(([, [name]]) => name === localCode)?.[0],
       path: envelope.localPath,
     });
   }

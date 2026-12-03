@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { getSystemErrorName } from 'node:util';
 import {
   mapKernelErrorToJsError,
   decodeNapiKernelError,
@@ -397,7 +398,7 @@ describe('KernelErrorMapping.decodeNapiKernelError — local file errors', () =>
       ) as NodeJS.ErrnoException;
       expect(error.code).to.equal(expected);
       expect(error.path).to.equal('/allowed/missing');
-      expect(error.errno).to.be.lessThan(0);
+      expect(getSystemErrorName(error.errno as number)).to.equal(expected);
       expect(error).to.have.property('kernelMetadata').with.property('queryId', 'query-id');
     });
   }
@@ -411,10 +412,12 @@ describe('KernelErrorMapping.decodeNapiKernelError — Volume transfer errors', 
           code: 'NotFound',
           message: 'Volume storage request failed: HTTP 404',
           errorCode: 'VOLUME_STORAGE_HTTP_ERROR',
+          sqlState: 'HY000',
         })}`,
       ),
     );
     expect(error).to.be.instanceOf(StagingError);
     expect(error.message).to.equal('Volume storage request failed: HTTP 404');
+    expect(error).to.have.property('sqlState', 'HY000');
   });
 });
