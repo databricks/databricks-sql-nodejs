@@ -1,7 +1,7 @@
 import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
-import { Table, tableFromArrays, tableToIPC, RecordBatch, TypeMap } from 'apache-arrow';
+import { Table, tableFromArrays, tableToIPC, RecordBatch, TypeMap, Decimal, vectorFromArray, util } from 'apache-arrow';
 import ArrowResultConverter, { bigNumDecimalToString } from '../../../lib/result/ArrowResultConverter';
 import { ArrowBatch } from '../../../lib/result/utils';
 import ResultsProviderStub from '../.stubs/ResultsProviderStub';
@@ -293,10 +293,20 @@ describe('ArrowResultConverter', () => {
   });
 
   it('formats unscaled decimals to exact strings (bigNumDecimalToString)', () => {
-    expect(bigNumDecimalToString(BigInt('1234567890'), 5)).to.equal('12345.67890'); // trailing zero kept
+    const unscaled = ['1234567890', '-1234567890123456789', '5', '-5', '12345'];
+    const values = vectorFromArray(
+      unscaled.map((value) => {
+        const unsigned = BigInt.asUintN(128, BigInt(value));
+        return Uint32Array.from([0, 32, 64, 96], (shift) => Number((unsigned >> BigInt(shift)) & BigInt('4294967295')));
+      }),
+      new Decimal(0, 38, 128),
+    );
+    const fromArrow = (index: number) => util.bigNumToBigInt(util.BN.decimal(values.get(index)!));
+    expect(bigNumDecimalToString(fromArrow(0), 5)).to.equal('12345.67890');
+    expect(bigNumDecimalToString(fromArrow(1), 4)).to.equal('-123456789012345.6789');
+    expect(bigNumDecimalToString(fromArrow(2), 2)).to.equal('0.05');
+    expect(bigNumDecimalToString(fromArrow(3), 2)).to.equal('-0.05');
+    expect(bigNumDecimalToString(fromArrow(4), 0)).to.equal('12345');
     expect(bigNumDecimalToString(BigInt('-1234567890123456789'), 4)).to.equal('-123456789012345.6789');
-    expect(bigNumDecimalToString(BigInt('5'), 2)).to.equal('0.05'); // leading zero synthesized
-    expect(bigNumDecimalToString(BigInt('-5'), 2)).to.equal('-0.05');
-    expect(bigNumDecimalToString(BigInt('12345'), 0)).to.equal('12345'); // scale 0 → integer string
   });
 });
