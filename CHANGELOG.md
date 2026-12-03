@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, so applications can supply and refresh credentials through their providers, including `enableTokenFederation`. Requires `@databricks/databricks-sql-kernel-*` native packages from a release that adds custom credentials providers.
+- Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`. Requires `@databricks/databricks-sql-kernel-*` native packages from a release that adds custom credentials providers.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
 - Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
 - Release completed Thrift CloudFetch body-reader listeners so idle connections do not retain downloaded result buffers.

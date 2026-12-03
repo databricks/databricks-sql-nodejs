@@ -15,6 +15,13 @@
 /* eslint-disable no-await-in-loop */
 import { expect } from 'chai';
 import { Headers, HeadersInit } from 'node-fetch';
+import sinon from 'sinon';
+import DBSQLClient from '../../../lib/DBSQLClient';
+import ThriftBackend from '../../../lib/thrift-backend/ThriftBackend';
+import StatusError from '../../../lib/errors/StatusError';
+import reydenCache from '../../../lib/ReydenWarehouseCache';
+import { TStatusCode } from '../../../thrift/TCLIService_types';
+import * as KernelNativeLoader from '../../../lib/kernel/KernelNativeLoader';
 import KernelBackend from '../../../lib/kernel/KernelBackend';
 import { toKernelHeaderEntries } from '../../../lib/kernel/KernelAuth';
 import { KernelNativeBinding } from '../../../lib/kernel/KernelNativeLoader';
@@ -155,6 +162,59 @@ describe('KernelBackend — External auth (custom, token-provider, external-toke
     expect(opens[0].options.authMode).to.equal('Pat');
     expect(opens[0].argCount).to.equal(1);
   });
+});
+
+describe('DBSQLClient — injected authentication provider on the kernel', () => {
+  for (const fallback of [false, true]) {
+    for (const withPat of [false, true]) {
+      it(`uses the injected provider with ${withPat ? 'a PAT' : 'no authType'}${
+        fallback ? ' after KP001' : ''
+      }`, async () => {
+        const { binding, calls: opens } = makeBinding();
+        const sandbox = sinon.createSandbox();
+        const client = new DBSQLClient();
+        const authenticate = sandbox.stub().resolves({ Authorization: 'Bearer injected' });
+        const provider: IAuthentication = { authenticate };
+        const options = {
+          ...connection,
+          ...(withPat ? { authType: 'access-token' as const, token: 'dapi-other-principal' } : {}),
+          telemetryEnabled: false,
+          useKernel: !fallback,
+        };
+        sandbox.stub(KernelNativeLoader, 'getKernelNative').returns(binding);
+        if (fallback) {
+          // Stub Thrift I/O but exercise real fallback and kernel auth routing.
+          sandbox.stub(client as any, 'createConnectionProvider').returns({
+            getThriftConnection: async () => ({ on: () => {} }),
+          });
+          sandbox.stub(ThriftBackend.prototype as any, 'openSessionWithThrift').rejects(
+            new StatusError({
+              statusCode: TStatusCode.ERROR_STATUS,
+              errorMessage: 'Thrift rejected',
+              sqlState: 'KP001',
+            }),
+          );
+        }
+        try {
+          await client.connect(options as any, provider);
+          await client.openSession();
+          expect(opens).to.have.length(1);
+          expect(opens[0].options.authMode).to.equal('External');
+          expect(opens[0].options).not.to.have.property('token');
+          expect(authenticate.called).to.be.false;
+          expect(await (opens[0].headerProvider as HeaderProvider)()).to.deep.equal([
+            { name: 'Authorization', value: 'Bearer injected' },
+          ]);
+          expect(authenticate.calledOnce).to.be.true;
+          expect(options).not.to.have.property('provider');
+        } finally {
+          await client.close();
+          sandbox.restore();
+          reydenCache.clear();
+        }
+      });
+    }
+  }
 });
 
 describe('toKernelHeaderEntries', () => {
