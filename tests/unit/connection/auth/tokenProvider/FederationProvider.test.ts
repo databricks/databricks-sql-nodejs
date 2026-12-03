@@ -204,6 +204,250 @@ describe('FederationProvider', () => {
     });
   });
 
+  describe('caching', () => {
+    let clock: sinon.SinonFakeTimers;
+
+    beforeEach(() => {
+      clock = sinon.useFakeTimers(Date.now());
+    });
+
+    afterEach(() => {
+      clock.restore();
+      setFederationFetchForTest(); // restore real node-fetch
+    });
+
+    // Same fake-response helper as the 'exchange path' block above.
+    function buildFakeResponse(opts: {
+      ok: boolean;
+      status?: number;
+      statusText?: string;
+      body?: unknown;
+      text?: string;
+    }): nodeFetch.Response {
+      return {
+        ok: opts.ok,
+        status: opts.status ?? (opts.ok ? 200 : 500),
+        statusText: opts.statusText ?? '',
+        json: async () => opts.body,
+        text: async () => opts.text ?? '',
+      } as unknown as nodeFetch.Response;
+    }
+
+    function stubExchangedTokens(tokens: string[], expiresIn = 3600): sinon.SinonStub {
+      let call = 0;
+      const stub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      stub.callsFake(async () => {
+        const accessToken = tokens[Math.min(call, tokens.length - 1)];
+        call += 1;
+        return buildFakeResponse({
+          ok: true,
+          body: { access_token: accessToken, token_type: 'Bearer', expires_in: expiresIn },
+        });
+      });
+      return stub;
+    }
+
+    it('should reuse the exchanged token on repeated calls', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = stubExchangedTokens(['exchanged-1']);
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token1 = await federationProvider.getToken();
+      const token2 = await federationProvider.getToken();
+      const token3 = await federationProvider.getToken();
+
+      expect(fetchStub.callCount).to.equal(1); // One exchange for all calls
+      expect(token1.accessToken).to.equal('exchanged-1');
+      expect(token2).to.equal(token1);
+      expect(token3).to.equal(token1);
+    });
+
+    it('should re-exchange when the subject token changes', async () => {
+      const foreignJwt1 = createJWT({ iss: 'https://idp.example.com', sub: 'a' });
+      const foreignJwt2 = createJWT({ iss: 'https://idp.example.com', sub: 'b' });
+      const baseProvider = new MockTokenProvider(foreignJwt1);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = stubExchangedTokens(['exchanged-1', 'exchanged-2']);
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal('exchanged-1');
+
+      baseProvider.tokenToReturn = new Token(foreignJwt2);
+      const token2 = await federationProvider.getToken();
+
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token2.accessToken).to.equal('exchanged-2');
+      // The second exchange must use the new subject token.
+      const secondBody = fetchStub.secondCall.args[1]!.body as string;
+      expect(secondBody).to.contain(encodeURIComponent(foreignJwt2));
+    });
+
+    it('should not re-exchange while the exchanged token is outside the refresh threshold', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com', {
+        refreshThresholdMs: 5 * 60 * 1000,
+      });
+      const fetchStub = stubExchangedTokens(['exchanged-1']);
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      await federationProvider.getToken();
+      clock.tick(4 * 60 * 1000); // Still 6 minutes until expiry
+      await federationProvider.getToken();
+
+      expect(fetchStub.callCount).to.equal(1);
+    });
+
+    it('should re-exchange when the exchanged token nears expiry', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com', {
+        refreshThresholdMs: 5 * 60 * 1000,
+      });
+      // 10-minute lifetime so the 5-minute threshold is reachable in the test.
+      const fetchStub = stubExchangedTokens(['exchanged-1', 'exchanged-2'], 10 * 60);
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal('exchanged-1');
+
+      clock.tick(6 * 60 * 1000); // Now within the 5-minute refresh threshold
+      const token2 = await federationProvider.getToken();
+
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token2.accessToken).to.equal('exchanged-2');
+    });
+
+    it('should coalesce concurrent calls into a single exchange', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+
+      let resolveFetch: ((response: nodeFetch.Response) => void) | undefined;
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub.callsFake(
+        () =>
+          new Promise<nodeFetch.Response>((resolve) => {
+            resolveFetch = resolve;
+          }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const promise1 = federationProvider.getToken();
+      const promise2 = federationProvider.getToken();
+      const promise3 = federationProvider.getToken();
+
+      // Let the microtask chain reach the fetch stub before resolving it.
+      for (let i = 0; i < 10 && !resolveFetch; i += 1) {
+        await clock.tickAsync(0);
+      }
+
+      resolveFetch!(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-concurrent', token_type: 'Bearer', expires_in: 3600 },
+        }),
+      );
+
+      const [token1, token2, token3] = await Promise.all([promise1, promise2, promise3]);
+
+      expect(fetchStub.callCount).to.equal(1);
+      expect(token1.accessToken).to.equal('exchanged-concurrent');
+      expect(token2.accessToken).to.equal('exchanged-concurrent');
+      expect(token3.accessToken).to.equal('exchanged-concurrent');
+    });
+
+    it('should retry the exchange after a failure instead of caching it', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub
+        .onFirstCall()
+        .resolves(buildFakeResponse({ ok: false, status: 400, statusText: 'Bad Request', text: 'invalid_grant' }));
+      fetchStub.onSecondCall().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-later', token_type: 'Bearer', expires_in: 3600 },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      // First call falls back to the original token; nothing is cached.
+      const token1 = await federationProvider.getToken();
+      expect(token1.accessToken).to.equal(foreignJwt);
+      expect(fetchStub.callCount).to.equal(1);
+
+      // The next call re-attempts the exchange.
+      const token2 = await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token2.accessToken).to.equal('exchanged-later');
+    });
+
+    it('should reject and retry on the next call when returnOriginalTokenOnFailure is false', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com', {
+        returnOriginalTokenOnFailure: false,
+      });
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>();
+      fetchStub
+        .onFirstCall()
+        .resolves(buildFakeResponse({ ok: false, status: 400, statusText: 'Bad Request', text: 'invalid_grant' }));
+      fetchStub.onSecondCall().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-later', token_type: 'Bearer', expires_in: 3600 },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      let firstError: Error | undefined;
+      try {
+        await federationProvider.getToken();
+      } catch (error) {
+        firstError = error as Error;
+      }
+      expect(firstError, 'first call must reject').to.exist;
+      expect(firstError!.message).to.contain('400');
+      expect(fetchStub.callCount).to.equal(1);
+
+      // The failure must not be cached or poison later calls: the second
+      // call re-attempts the exchange and succeeds.
+      const token2 = await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(2);
+      expect(token2.accessToken).to.equal('exchanged-later');
+    });
+
+    it('should assume a default TTL when the response has no expires_in', async () => {
+      const foreignJwt = createJWT({ iss: 'https://idp.example.com' });
+      const baseProvider = new MockTokenProvider(foreignJwt);
+      const federationProvider = new FederationProvider(baseProvider, 'my-workspace.cloud.databricks.com');
+
+      // 'exchanged-no-expiry' is not a JWT, so there is no exp claim either;
+      // the default 1-hour TTL applies.
+      const fetchStub = sinon.stub<Parameters<typeof nodeFetch>, ReturnType<typeof nodeFetch>>().resolves(
+        buildFakeResponse({
+          ok: true,
+          body: { access_token: 'exchanged-no-expiry', token_type: 'Bearer' },
+        }),
+      );
+      setFederationFetchForTest(fetchStub as unknown as typeof nodeFetch);
+
+      const token = await federationProvider.getToken();
+
+      expect(token.expiresAt).to.exist;
+      expect(token.expiresAt!.getTime() - Date.now()).to.equal(60 * 60 * 1000);
+
+      // And it is still cached until the threshold.
+      await federationProvider.getToken();
+      expect(fetchStub.callCount).to.equal(1);
+    });
+  });
+
   describe('getName', () => {
     it('should return wrapped name', () => {
       const baseProvider = new MockTokenProvider('token');
