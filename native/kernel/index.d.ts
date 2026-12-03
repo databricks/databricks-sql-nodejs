@@ -319,7 +319,7 @@ export declare class Connection {
    * uses (`runAsync: true`): the SEA backend submits, returns a
    * pending operation handle, and polls to terminal during
    * fetch. Option semantics (statementConf / queryTags /
-   * rowLimit / positional + named params) match `executeStatement`.
+   * rowLimit / lz4Compression / positional + named params) match `executeStatement`.
    * Submit always sends `wait_timeout=0s` so the call returns
    * immediately; the caller drives completion via `status()` /
    * `awaitResult()`. Only the blocking-vs-pending return contract
@@ -1090,6 +1090,7 @@ export interface ConnectionOptions {
  *   `key:value` wire shape NodeJS Thrift's `serializeQueryTags`
  *   produces (`lib/utils/queryTags.ts`). Backslashes in keys are
  *   doubled; backslash/colon/comma in values are backslash-escaped.
+ * - `lz4Compression` — override the session default for Arrow result compression
  *
  * `rowLimit` (SEA `row_limit`) is exposed here and threaded onto the kernel
  * `StatementSpec`. `positionalParams` (`?`) and `namedParams` (`:name`)
