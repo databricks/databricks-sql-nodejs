@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
 - Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
 - Honor client and per-statement `useLZ4Compression` in the kernel backend. The platform-specific `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#511.

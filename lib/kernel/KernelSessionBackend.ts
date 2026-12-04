@@ -194,8 +194,8 @@ export default class KernelSessionBackend implements ISessionBackend {
     //     polling past it — a terminal `Statement` (result inline) for a fast
     //     query, or a still-running `AsyncStatement` (poll/cancel handle) for a
     //     slow one. The handle is server-owned, so a long query stays cancellable
-    //     via `op.cancel()` and `close()` is a clean release (no client-side
-    //     drive-to-terminal). `queryTimeout` is a no-op here (see the note
+    //     via `op.cancel()` and `close()` releases it; a concurrent native
+    //     call may be cancelled by close. `queryTimeout` is a no-op here (see the note
     //     below) — it is NOT mapped to the server `wait_timeout`.
     //
     //   - `runAsync: true` — ASYNC. Submit (`wait_timeout=0s`): the server
@@ -223,8 +223,8 @@ export default class KernelSessionBackend implements ISessionBackend {
       //   - a terminal `Statement` (result inline) for a fast query, or
       //   - an `AsyncStatement` (a poll/cancel handle) for a slow one.
       // Either way the handle is tied to a server-owned statement, so a long
-      // query stays cancellable via `op.cancel()` and `close()` is a clean
-      // release (no client-side drive-to-terminal). Fire-and-forget DDL/DML
+      // query stays cancellable via `op.cancel()`; `close()` releases the handle
+      // and can cancel a concurrent native call. Fire-and-forget DDL/DML
       // commits because the server runs it inline during the POST.
       let direct: KernelStatement | KernelNativeAsyncStatement;
       try {

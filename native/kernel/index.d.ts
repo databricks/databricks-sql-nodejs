@@ -24,6 +24,8 @@ export declare class AsyncResultHandle {
    * `statementId`.
    */
   get statementId(): string
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
   /**
    * Pull the next batch of results. Returns `null` when the
    * stream is exhausted. The returned `ArrowBatch.ipcBytes` is a
@@ -151,7 +153,9 @@ export declare class AsyncStatement {
    *
    * Also invalidates the handles `awaitResult()` returned: their
    * `fetchNextBatch()` then rejects with `InvalidStatementHandle`,
-   * unless a fetch was in progress when `close()` ran.
+   * unless a fetch was in progress when `close()` ran. If another call on
+   * the statement is still running, such as an `awaitResult()` and its
+   * Volume transfer, the statement is cancelled first.
    */
   close(): Promise<void>
 }
@@ -444,6 +448,8 @@ export declare class Statement {
    * kernel / server logs which key on the same id.
    */
   get statementId(): string
+  /** True when the server marked this result as a Volume PUT, GET or REMOVE. */
+  get isVolumeOperation(): boolean
   /**
    * Number of rows modified by the statement (UPDATE / INSERT /
    * DELETE / MERGE). `null` for SELECT and on warehouses that don't
@@ -593,9 +599,8 @@ export interface ArrowSchema {
  * `'OAuthM2m'`, `'OAuthU2m'`, `'AzureSpM2m'`).
  *
  * Mirrors the kernel [`AuthConfig`] variants this binding supports.
- * `OAuthFederation` / `External` are intentionally not exposed yet — the
- * kernel marks federation as not-yet-implemented and `External` is a
- * Rust-trait escape hatch with no JS-callback bridge.
+ * `OAuthFederation` is intentionally not exposed yet — the kernel marks
+ * federation as not-yet-implemented.
  */
 export declare const enum AuthMode {
   /** Personal access token (`token`). */
@@ -621,7 +626,12 @@ export declare const enum AuthMode {
    * `azureWorkspaceResourceId` is set — additionally sends the SP
    * management token for an RBAC-only service principal.
    */
-  AzureSpM2m = 'AzureSpM2m'
+  AzureSpM2m = 'AzureSpM2m',
+  /**
+   * Caller-supplied credentials: the `headerProvider` passed to
+   * `openSession`, called once per authenticated request.
+   */
+  External = 'External'
 }
 
 /**
@@ -669,7 +679,7 @@ export interface ConnectionOptions {
   authMode?: AuthMode
   /**
    * Personal access token. Required (and non-empty) for
-   * [`AuthMode::Pat`]; ignored otherwise.
+   * [`AuthMode::Pat`]; rejected for [`AuthMode::External`], ignored otherwise.
    */
   token?: string
   /**
@@ -1068,7 +1078,8 @@ export interface ConnectionOptions {
    * long a single HTTP round-trip may block waiting on the server
    * before the request errors out. Maps onto the kernel
    * [`HttpConfig::request_timeout`] (the internal reqwest
-   * `Client::timeout`).
+   * `Client::timeout`), which is also the idle limit for Volume file
+   * transfers. `0` keeps the kernel default.
    *
    * Omitted ⇒ kernel default (120 000 ms / 120 s). Napi-rs
    * serialises `u32` as JS `number`; the largest representable value
@@ -1169,6 +1180,14 @@ export interface ExecuteOptions {
    * typed parameters or combine named and positional markers.
    */
   rawParams?: Array<RawParameterInput>
+  /**
+   * Volume transfer settings. With them, executing a Volume PUT, GET or
+   * REMOVE also runs its file transfer, and a failed transfer fails the
+   * execution. Omitted ⇒ a Volume statement returns its instruction row
+   * and moves no file. Maps to `StatementSpec.volume`. No upload bytes
+   * can be passed, so `PUT '__input_stream__'` fails.
+   */
+  volume?: VolumeExecuteOptions
 }
 
 /**
@@ -1253,10 +1272,17 @@ export interface NamedTypedValueInput {
  * `options.auth_mode` (PAT / OAuth M2M / OAuth U2M) — see
  * [`build_auth_config`].
  *
+ * `headerProvider` is required for, and only allowed with, `authMode`
+ * `External`. It is an async function returning `HeaderEntry[]` (usually an
+ * `Authorization` entry plus any extra headers), called once per
+ * authenticated request with no caching; the kernel's token-federation
+ * exchange does not run for it. A rejection fails that request. Conflicting
+ * token, OAuth, JWT, Azure, federation or token-cache options are rejected.
+ *
  * The JS-visible name is `openSession` (napi-rs converts snake_case
  * to camelCase for free functions).
  */
-export declare function openSession(options: ConnectionOptions): Promise<Connection>
+export declare function openSession(options: ConnectionOptions, headerProvider?: (() => Promise<Array<HeaderEntry>>) | undefined | null): Promise<Connection>
 
 /**
  * Programmatic HTTP/HTTPS/SOCKS proxy configuration, mirroring the kernel's
@@ -1339,3 +1365,14 @@ export interface TypedValueInput {
  * loaded?" probe for the JS-side loader's structured diagnostics.
  */
 export declare function version(): string
+
+/** Volume transfer settings for one execution. */
+export interface VolumeExecuteOptions {
+  /**
+   * Local directories a PUT may read from and a GET may write to. The
+   * local path, with symlinks resolved, must be inside one of them.
+   */
+  allowedPaths: Array<string>
+  /** Report success when REMOVE targets an object that does not exist. */
+  removeNotFoundIsSuccess?: boolean
+}
