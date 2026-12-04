@@ -48,6 +48,9 @@ class FakeNativeStatement implements KernelStatement {
   // Mirrors the kernel `Statement.statementId` getter.
   public readonly statementId = '01ef-fake-statement-id';
 
+  // Mirrors the kernel `Statement.isVolumeOperation` getter.
+  public readonly isVolumeOperation = false;
+
   public async fetchNextBatch() {
     return null;
   }

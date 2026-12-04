@@ -138,7 +138,7 @@ export interface KernelSessionDefaults {
    * Retry/backoff tuning forwarded to the kernel (which owns the retry loop
    * on the kernel path). These mirror the driver's `ClientConfig` retry knobs —
    * the same ones the Thrift `HttpRetryPolicy` uses — converted from the
-   * connector's milliseconds to the kernel's whole seconds, so a single
+   * connector's milliseconds to the kernel's (fractional) seconds, so a single
    * retry config governs both backends. Unset ⇒ kernel default policy.
    * Map onto the napi `ConnectionOptions.retry{Min,Max}WaitSecs` /
    * `retryMaxAttempts` / `retryOverallTimeoutSecs` (see `buildKernelRetryOptions`).
@@ -615,12 +615,13 @@ export function buildKernelHttpOptions(options: ConnectionOptions): KernelHttpOp
  */
 /**
  * Convert the driver's `ClientConfig` retry knobs (milliseconds, total-attempt
- * count) into the kernel's `ConnectionOptions` retry kwargs (whole seconds).
+ * count) into the kernel's `ConnectionOptions` retry kwargs (seconds).
  * The kernel owns the retry loop on the kernel path, so forwarding these keeps kernel
  * and Thrift governed by one retry config. `retryMaxAttempts` is a TOTAL attempt
  * count on both sides (the kernel converts to retries-after-first internally),
- * so it passes through directly. Sub-second delays round to the nearest second
- * (the kernel's granularity); all values are clamped into the napi `u32` range.
+ * so it passes through directly. Delays and the budget are sent as fractional
+ * seconds (`500` ms → `0.5`), so sub-second values keep their precision; all
+ * values are clamped to `[0, u32 max]`.
  */
 export function buildKernelRetryOptions(config: {
   retryMaxAttempts?: number;
@@ -631,7 +632,7 @@ export function buildKernelRetryOptions(config: {
   KernelSessionDefaults,
   'retryMinWaitSecs' | 'retryMaxWaitSecs' | 'retryMaxAttempts' | 'retryOverallTimeoutSecs'
 > {
-  const msToSecs = (ms: number): number => Math.min(MAX_U32, Math.max(0, Math.round(ms / 1000)));
+  const msToSecs = (ms: number): number => Math.min(MAX_U32, Math.max(0, ms / 1000));
   const clampU32 = (n: number): number => Math.min(MAX_U32, Math.max(0, Math.trunc(n)));
   // Only forward a knob the connector actually set to a finite number; an
   // absent/garbage value is OMITTED so the kernel keeps its built-in default
