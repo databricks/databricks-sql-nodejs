@@ -147,20 +147,22 @@ export default class KernelSessionBackend implements ISessionBackend {
    *   - `useLZ4Compression` → `lz4Compression`, with the client setting as the default;
    *   - `queryTags` → serialised into the conf overlay's reserved
    *     `query_tags` key (the same wire shape Thrift's `serializeQueryTags`
-   *     produces), merged with any explicit `statementConf`.
+   *     produces), merged with any explicit `statementConf`;
+   *   - `stagingAllowedLocalPath` → the Volume options, so the kernel runs the
+   *     file transfer of a Volume PUT, GET or REMOVE inside execute.
    *
    * The kernel backend logs a warning when a statement supplies `useCloudFetch`
-   * or `stagingAllowedLocalPath` and ignores those hints. The session controls
-   * CloudFetch through `ResultConfig`. The facade applies `maxRows` at fetch time.
+   * and ignores that hint. The session controls CloudFetch through `ResultConfig`.
+   * The facade applies `maxRows` at fetch time.
    */
   public async executeStatement(statement: string, options: ExecuteStatementOptions): Promise<IOperationBackend> {
     this.failIfClosed();
+    const volume = options.stagingAllowedLocalPath !== undefined;
 
     // Per-statement options the kernel backend doesn't honour are treated as
     // NO-OPs (logged at warn), not errors — so call sites written for the Thrift
     // backend are drop-in on the kernel path. These are perf/format hints the
-    // kernel governs internally (useCloudFetch) or a feature
-    // it doesn't expose yet (staging); ignoring them cannot change query results.
+    // kernel governs internally (useCloudFetch); ignoring them cannot change query results.
     // NB: parameter binding (compound/BINARY) is deliberately NOT no-op'd — a
     // dropped param would silently change results, so it still throws.
     if (options.useCloudFetch !== undefined) {
@@ -169,14 +171,6 @@ export default class KernelSessionBackend implements ISessionBackend {
         .log(
           LogLevel.warn,
           'kernel executeStatement: ignoring per-statement `useCloudFetch` — result fetching is governed by the kernel result configuration (no-op on kernel).',
-        );
-    }
-    if (options.stagingAllowedLocalPath !== undefined) {
-      this.context
-        .getLogger()
-        .log(
-          LogLevel.warn,
-          'kernel executeStatement: ignoring `stagingAllowedLocalPath` — volume/staging operations are not yet supported on the kernel backend (no-op).',
         );
     }
 
@@ -245,9 +239,14 @@ export default class KernelSessionBackend implements ISessionBackend {
       // Feature-detect the arm via a type guard: only the Running `AsyncStatement`
       // exposes `awaitResult`; the terminal `Statement` (Completed arm) does not.
       if (isKernelAsyncStatement(direct)) {
-        return new KernelOperationBackend({ asyncStatement: direct, context: this.context, rowMode: options.rowMode });
+        return new KernelOperationBackend({
+          asyncStatement: direct,
+          context: this.context,
+          rowMode: options.rowMode,
+          volume,
+        });
       }
-      return new KernelOperationBackend({ statement: direct, context: this.context, rowMode: options.rowMode });
+      return new KernelOperationBackend({ statement: direct, context: this.context, rowMode: options.rowMode, volume });
     }
 
     // Async path: submit (`wait_timeout=0s`) returns a pending handle the
@@ -264,6 +263,7 @@ export default class KernelSessionBackend implements ISessionBackend {
       asyncStatement: asyncStatement!,
       context: this.context,
       rowMode: options.rowMode,
+      volume,
     });
   }
 
@@ -307,6 +307,16 @@ export default class KernelSessionBackend implements ISessionBackend {
       if (Object.keys(statementConf).length > 0) {
         execOptions.statementConf = statementConf;
       }
+    }
+
+    if (options.stagingAllowedLocalPath !== undefined) {
+      execOptions.volume = {
+        allowedPaths: Array.isArray(options.stagingAllowedLocalPath)
+          ? options.stagingAllowedLocalPath
+          : [options.stagingAllowedLocalPath],
+        // Node Thrift REMOVE treats a missing object as success.
+        removeNotFoundIsSuccess: true,
+      };
     }
 
     return execOptions;

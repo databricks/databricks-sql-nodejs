@@ -10,6 +10,7 @@
 - **Behavior change:** Thrift `getSchema()` and `getResultMetadata().schema` return `{ columns: [] }` for statements without output columns when Arrow metadata has no fields. Check `columns.length` before indexing. `getMetadata()` and responses without Arrow metadata (including `arrowEnabled: false` and older protocols) retain the `Result STRING` placeholder. (#651)
 - Fix `fetchAll()` and `fetchChunk()` hanging on column-based results with an empty or missing schema. (#651)
 - Kernel backend: support SOCKS proxies through the `proxy` option.
+- Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set. The kernel runs the transfer inside execution, and local paths, with symlinks resolved, must be within the allowed paths. The published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#520 and #521 (#613).
 
 ## 3.1.0
 

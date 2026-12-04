@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { getSystemErrorName } from 'node:util';
 import {
   mapKernelErrorToJsError,
   decodeNapiKernelError,
@@ -10,6 +11,7 @@ import HiveDriverError from '../../../lib/errors/HiveDriverError';
 import AuthenticationError from '../../../lib/errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../../../lib/errors/OperationStateError';
 import ParameterError from '../../../lib/errors/ParameterError';
+import StagingError from '../../../lib/errors/StagingError';
 
 describe('KernelErrorMapping.mapKernelErrorToJsError', () => {
   // The 13 kernel ErrorCode variants — kept in sync with src/kernel_error.rs:66-134.
@@ -370,5 +372,52 @@ describe('KernelErrorMapping.decodeNapiKernelError — cause chain', () => {
     const err = decodeNapiKernelError(plain) as Error & { cause?: unknown };
     expect(err).to.equal(plain);
     expect(err.cause).to.equal(undefined);
+  });
+});
+
+describe('KernelErrorMapping.decodeNapiKernelError — local file errors', () => {
+  for (const [raw, kind, expected] of [
+    [2, 'NotFound', 'ENOENT'],
+    [undefined, 'PermissionDenied', 'EACCES'],
+    [undefined, 'Unrecognized', 'EIO'],
+    [1000000, 'NotFound', 'ENOENT'],
+  ] as const) {
+    it(`preserves local file error code and path for ${kind}/${raw}`, () => {
+      const error = decodeNapiKernelError(
+        new Error(
+          `__databricks_error__:${JSON.stringify({
+            code: 'NotFound',
+            message: 'Local file does not exist',
+            localOsError: raw,
+            localErrorKind: kind,
+            localPath: '/allowed/missing',
+            sqlState: 'HY000',
+            queryId: 'query-id',
+          })}`,
+        ),
+      ) as NodeJS.ErrnoException;
+      expect(error.code).to.equal(expected);
+      expect(error.path).to.equal('/allowed/missing');
+      expect(getSystemErrorName(error.errno as number)).to.equal(expected);
+      expect(error).to.have.property('kernelMetadata').with.property('queryId', 'query-id');
+    });
+  }
+});
+
+describe('KernelErrorMapping.decodeNapiKernelError — Volume transfer errors', () => {
+  it('raises StagingError for a failed Volume transfer, as on Thrift', () => {
+    const error = decodeNapiKernelError(
+      new Error(
+        `__databricks_error__:${JSON.stringify({
+          code: 'NotFound',
+          message: 'Volume storage request failed: HTTP 404',
+          errorCode: 'VOLUME_STORAGE_HTTP_ERROR',
+          sqlState: 'HY000',
+        })}`,
+      ),
+    );
+    expect(error).to.be.instanceOf(StagingError);
+    expect(error.message).to.equal('Volume storage request failed: HTTP 404');
+    expect(error).to.have.property('sqlState', 'HY000');
   });
 });

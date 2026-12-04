@@ -78,7 +78,7 @@ Per-statement `useCloudFetch` overrides remain unsupported on the kernel backend
 
 | Option                      | Type                     | Thrift | Kernel | Default Value       | Note                                                                                                                                                                                                                                            |
 | --------------------------- | ------------------------ | :----: | :----: | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `socketTimeout`             | `number` (ms)            |   ✅   |   ⚠️   | `900000` / `120000` | Kernel forwards only positive values. `0` means no timeout on Thrift but is omitted on Kernel, which then keeps its 120-second default.                                                                                                         |
+| `socketTimeout`             | `number` (ms)            |   ✅   |   ⚠️   | `900000` / `120000` | Kernel forwards only positive values. `0` means no timeout on Thrift but is omitted on Kernel, which then keeps its 120-second default. For a Volume transfer, the kernel uses it as an idle limit.                                             |
 | `proxy`                     | `ProxyOptions`           |   ✅   |   ⚠️   | —                   | `{protocol, host, port, auth}`. Kernel maps `socks` to `socks5h` (DNS at the proxy, as on Thrift) and doesn't send a SOCKS4 user ID yet. Without `proxy`, it honors `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (SOCKS too); Thrift ignores them. |
 | `noProxy` (internal)        | `string`                 |   ❌   |   ⚠️   | —                   | Runtime-only Kernel bypass list, forwarded as `bypassHosts` only when an explicit `proxy` is also supplied.                                                                                                                                     |
 | `customHeaders`             | `Record<string, string>` |   ✅   |   ✅   | —                   | Sent on workspace, telemetry and feature-flag requests, not OAuth. Workspace calls ignore caller `Authorization`, `User-Agent`, `Content-Type`, `Content-Length`, `Transfer-Encoding`, `Connection`; Kernel also ignores `x-databricks-org-id`. |
@@ -213,7 +213,7 @@ telemetry implementation, so only the options explicitly forwarded by
 | `maxRows`                 | `number \| bigint \| Int64 \| null`                     |   ✅   |   ❌   | `100000` / —   | Thrift uses it for the initial Direct Results row count; `null` disables Direct Results. Kernel does not retain or forward the supplied value.                            |
 | `useCloudFetch`           | `boolean`                                               |   ✅   |   ❌   | `true` / —     | Kernel logs and ignores this per-statement hint; Kernel result fetching owns its CloudFetch behavior.                                                                     |
 | `useLZ4Compression`       | `boolean`                                               |   ✅   |   ✅   | Client setting | Override the client setting for this statement. On Thrift, the option applies to inline results with CloudFetch disabled.                                                 |
-| `stagingAllowedLocalPath` | `string \| string[]`                                    |   ✅   |   ❌   | —              | Local allowlist for Thrift volume/staging operations. Kernel volume operations are unsupported.                                                                           |
+| `stagingAllowedLocalPath` | `string \| string[]`                                    |   ✅   |   ✅   | —              | Local allowlist for Volume operations. The kernel runs the transfer inside execution and also checks resolved symlink targets.                                            |
 | `namedParameters`         | `Record<string, DBSQLParameter \| DBSQLParameterValue>` |   ✅   |   ✅   | —              | Named SQL parameters. Cannot be combined with non-empty `ordinalParameters`. Thrift requires a protocol that supports parameterized queries.                              |
 | `ordinalParameters`       | `Array<DBSQLParameter \| DBSQLParameterValue>`          |   ✅   |   ✅   | —              | Positional SQL parameters. Cannot be combined with non-empty `namedParameters`.                                                                                           |
 | `queryTags`               | `Record<string, string \| null \| undefined>`           |   ✅   |   ✅   | —              | Serialized into the per-statement `query_tags` conf overlay on both.                                                                                                      |
@@ -244,8 +244,7 @@ session parameter surface.
 
 Thrift-only capabilities include custom OAuth persistence, SOCKS4 user IDs,
 authenticated/driver-buffer telemetry knobs, query timeout, Direct Results
-`maxRows`, per-statement CloudFetch hints, and
-volume operations.
+`maxRows`, and per-statement CloudFetch hints.
 
 Kernel-only capabilities include connection-pool sizing, proxy bypass hosts,
 independent TLS hostname verification, optional U2M disk caching, and

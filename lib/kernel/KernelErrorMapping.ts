@@ -1,7 +1,17 @@
+import { getSystemErrorMap } from 'node:util';
 import HiveDriverError from '../errors/HiveDriverError';
 import AuthenticationError from '../errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../errors/OperationStateError';
 import ParameterError from '../errors/ParameterError';
+import StagingError from '../errors/StagingError';
+
+const kindCodes: Record<string, string> = {
+  NotFound: 'ENOENT',
+  PermissionDenied: 'EACCES',
+  AlreadyExists: 'EEXIST',
+  NotADirectory: 'ENOTDIR',
+  IsADirectory: 'EISDIR',
+};
 
 /**
  * Sentinel prefix the napi binding's `napi_err_from_kernel` puts on
@@ -109,6 +119,25 @@ function defineErrorMetadata<K extends string, V>(error: Error, key: K, value: V
     enumerable: false,
     configurable: true,
   });
+}
+
+const STAGING_ERROR_CODES = new Set([
+  'VOLUME_STORAGE_HTTP_ERROR',
+  'VOLUME_PATH_NOT_ALLOWED',
+  'VOLUME_INVALID_INSTRUCTION',
+]);
+
+// A failed Volume transfer raises StagingError, as on Thrift.
+function toStagingTransferError(mapped: ErrorWithSqlState): ErrorWithSqlState {
+  const metadata = mapped.kernelMetadata;
+  if (metadata?.errorCode && STAGING_ERROR_CODES.has(metadata.errorCode)) {
+    const staging = new StagingError(mapped.message);
+    if (mapped.sqlState !== undefined) defineErrorMetadata(staging, 'sqlState', mapped.sqlState);
+    if (metadata) defineErrorMetadata(staging, 'kernelMetadata', metadata);
+    if ('cause' in mapped) defineErrorMetadata(staging, 'cause', mapped.cause);
+    return staging;
+  }
+  return mapped;
 }
 
 /**
@@ -311,7 +340,23 @@ export function decodeNapiKernelError(err: unknown): Error {
   const msg = envelope.message as string;
   const sqlState = typeof envelope.sqlState === 'string' ? envelope.sqlState : undefined;
 
-  const jsErr = mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
+  let jsErr = mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
+  if (typeof envelope.localPath === 'string' && typeof envelope.localErrorKind === 'string') {
+    const raw =
+      typeof envelope.localOsError === 'number' && Number.isSafeInteger(envelope.localOsError)
+        ? envelope.localOsError
+        : undefined;
+    // Node fs errors carry libuv error numbers, which differ from the OS codes on Windows.
+    const systemErrors = getSystemErrorMap();
+    const systemCode = process.platform !== 'win32' && raw ? systemErrors.get(-Math.abs(raw))?.[0] : undefined;
+    const localCode = systemCode ?? kindCodes[envelope.localErrorKind] ?? 'EIO';
+    // Shaped like a Node fs error, which carries no sqlState.
+    jsErr = Object.assign(new Error(msg), {
+      code: localCode,
+      errno: [...systemErrors].find(([, [name]]) => name === localCode)?.[0],
+      path: envelope.localPath,
+    });
+  }
 
   const meta = buildKernelMetadata(envelope);
   // Skip the namespace attachment entirely when no fields validated
@@ -327,5 +372,5 @@ export function decodeNapiKernelError(err: unknown): Error {
   // message is the whole envelope, including the unbounded diagnostics, which
   // `util.inspect` would print for every kernel error.
   defineErrorMetadata(jsErr, 'cause', new Error(boundCauseMessage(`${code}: ${msg}`)));
-  return jsErr;
+  return toStagingTransferError(jsErr);
 }
