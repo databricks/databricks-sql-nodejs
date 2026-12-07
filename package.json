@@ -109,10 +109,10 @@
     "brace-expansion@1": "1.1.21",
     "glob": "^14.0.6",
     "mocha": {
-      "minimatch": "^11.0.8"
+      "minimatch": "^11.0.10"
     },
     "test-exclude": {
-      "minimatch": "^11.0.8"
+      "minimatch": "^11.0.10"
     }
   }
 }

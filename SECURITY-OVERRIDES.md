@@ -51,13 +51,13 @@ This file documents the provenance and exit condition for each override. **When 
 - **Why an override is needed**: the fix shipped only in 14.0.6. mocha 12, nyc 18 and `test-exclude` 8 declare `glob ^13`, and `rimraf@3` declares `glob ^7`. `flat-cache` calls only `rimraf.sync`, which uses `glob.sync` and `glob.hasMagic`. glob 14 still exports both.
 - **Exit**: mocha, nyc and `test-exclude` widen to `glob ^14.0.6`, and eslint 9+ replaces `flat-cache@3` with a version that has no `rimraf` dependency.
 
-### `mocha` and `test-exclude` → `minimatch: ^11.0.8`
+### `mocha` and `test-exclude` → `minimatch: ^11.0.10`
 
 - **Class**: dev (mocha, nyc)
 - **Path**: `mocha → minimatch`, `nyc → test-exclude → minimatch`
-- **CVEs cleared**: GHSA-c859-jr93-m5j4 (`minimatch.escape()` output matches more or less than the literal input), GHSA-g3hv-75wg-m249 (DoS via globparts amplification)
-- **Why an override is needed**: mocha 12 and `test-exclude` 8 declare `minimatch ^10.2.2`, and both fixes shipped only in 11.x. Scoping the override to these two parents leaves the `minimatch@3` copies under eslint alone. Those are outside both advisory ranges. Keep it nested: npm 10 (CI's Node 22 job) rejects the lockfile in `npm ci` when a `minimatch@10` key overrides to 11.x.
-- **Exit**: mocha and `test-exclude` widen to `minimatch ^11.0.8`.
+- **CVEs cleared**: GHSA-c859-jr93-m5j4 (`minimatch.escape()` output matches more or less than the literal input), GHSA-g3hv-75wg-m249 (DoS via globparts amplification), GHSA-3924-r96c-gp9w (proto key bypasses cache-key weighting in the shared matcher cache)
+- **Why an override is needed**: mocha 12 and `test-exclude` 8 declare `minimatch ^10.2.2`, and all three fixes shipped only in 11.x. Scoping the override to these two parents leaves the `minimatch@3` copies under eslint alone. Those are outside all three advisory ranges. Keep it nested: npm 10 (CI's Node 22 job) rejects the lockfile in `npm ci` when a `minimatch@10` key overrides to 11.x.
+- **Exit**: mocha and `test-exclude` widen to `minimatch ^11.0.10`.
 
 ---
 
