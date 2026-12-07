@@ -10,6 +10,7 @@
 - **Behavior change:** Thrift `getSchema()` and `getResultMetadata().schema` return `{ columns: [] }` for statements without output columns when Arrow metadata has no fields. Check `columns.length` before indexing. `getMetadata()` and responses without Arrow metadata (including `arrowEnabled: false` and older protocols) retain the `Result STRING` placeholder. (#651)
 - Fix `fetchAll()` and `fetchChunk()` hanging on column-based results with an empty or missing schema. (#651)
 - Kernel backend: support SOCKS proxies through the `proxy` option.
+- Upgrade the mocha (12) and nyc (18) test tooling and update locked `glob` and `minimatch` versions to remediate security findings.
 
 ## 3.1.0
 

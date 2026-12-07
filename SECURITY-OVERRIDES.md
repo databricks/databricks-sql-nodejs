@@ -1,6 +1,6 @@
 # Security Overrides
 
-The `overrides` block in `package.json` pins transitive (and one direct) dependencies to versions that clear known CVEs. Each entry is debt — when the underlying ecosystem moves on, the corresponding entry should be removed.
+The `overrides` block in `package.json` pins transitive dependencies to versions that clear known CVEs. Each entry is debt — when the underlying ecosystem moves on, the corresponding entry should be removed.
 
 This file documents the provenance and exit condition for each override. **When adding or removing an override, update this file in the same commit.**
 
@@ -43,21 +43,21 @@ This file documents the provenance and exit condition for each override. **When 
 - **CVEs cleared**: GHSA-fjxv-7rqg-78g4 (unsafe random boundary generation)
 - **Exit**: `node-fetch` bumps its `form-data` dep range to include the patched line.
 
-### `serialize-javascript: ^7.0.5`
+### `glob: ^14.0.6`
 
-- **Class**: dev (mocha)
-- **Path**: `mocha → serialize-javascript`
-- **CVEs cleared**: GHSA-5c6j-r48x-rmvq (XSS via prototype pollution)
-- **Note**: the patched line requires Node ≥ 20, which is satisfied by the supported Node 22.23.4 minimum.
-- **Exit**: mocha bumps its declared range to the patched line.
+- **Class**: dev (mocha, nyc, eslint)
+- **Path**: `mocha → glob`, `nyc → glob`, `nyc → test-exclude → glob`, `eslint → file-entry-cache → flat-cache → rimraf@3 → glob`
+- **CVEs cleared**: GHSA-c6wh-w8c3-cv3g (absolute `ignore` pattern bypassed when `root`/`cwd` contains braces)
+- **Why an override is needed**: the fix shipped only in 14.0.6. mocha 12, nyc 18 and `test-exclude` 8 declare `glob ^13`, and `rimraf@3` declares `glob ^7`. `flat-cache` calls only `rimraf.sync`, which uses `glob.sync` and `glob.hasMagic`. glob 14 still exports both.
+- **Exit**: mocha, nyc and `test-exclude` widen to `glob ^14.0.6`, and eslint 9+ replaces `flat-cache@3` with a version that has no `rimraf` dependency.
 
-### `uuid: ^11.1.1`
+### `mocha` and `test-exclude` → `minimatch: ^11.0.8`
 
-- **Class**: dev (nyc)
-- **Path**: `nyc → istanbul-lib-processinfo → uuid`
-- **CVEs cleared**: GHSA-w5hq-g745-h8pq (buffer-bounds in v3/v5/v6, fixed in 11.1.1)
-- **Why an override is needed**: `istanbul-lib-processinfo` declares `uuid: ^8.3.2`, below the fix. The runtime paths (our top-level `uuid` and `thrift@0.25 → uuid`) already declare `^11.1.1` and do not depend on this override, which matters because npm never applies it for consumers. Keep `thrift`'s uuid range CommonJS-compatible (≤ 11); `uuid@12+` is ESM-only and breaks `require()` in Jest (#461). `tests/unit/thrift-cjs-compat.test.ts` checks this.
-- **Exit**: `istanbul-lib-processinfo` (or nyc) moves to `uuid ^11.1.1` or drops the dep.
+- **Class**: dev (mocha, nyc)
+- **Path**: `mocha → minimatch`, `nyc → test-exclude → minimatch`
+- **CVEs cleared**: GHSA-c859-jr93-m5j4 (`minimatch.escape()` output matches more or less than the literal input), GHSA-g3hv-75wg-m249 (DoS via globparts amplification)
+- **Why an override is needed**: mocha 12 and `test-exclude` 8 declare `minimatch ^10.2.2`, and both fixes shipped only in 11.x. Scoping the override to these two parents leaves the `minimatch@3` copies under eslint alone. Those are outside both advisory ranges. Keep it nested: npm 10 (CI's Node 22 job) rejects the lockfile in `npm ci` when a `minimatch@10` key overrides to 11.x.
+- **Exit**: mocha and `test-exclude` widen to `minimatch ^11.0.8`.
 
 ---
 
