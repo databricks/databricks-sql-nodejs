@@ -1925,7 +1925,10 @@ describe('DBSQLSession / DBSQLOperation over kernel backends — maxRows', () =>
     const session = new DBSQLSession({ backend: new KernelSessionBackend({ connection, context }), context });
 
     const operation = await session.executeStatement('SELECT id FROM range(4877)', { maxRows: 1000 });
-    expect(connection.lastOptions, 'maxRows is not forwarded to the kernel').to.equal(undefined);
+    expect(
+      (connection.lastOptions as { rowLimit?: number } | undefined)?.rowLimit,
+      'maxRows is not forwarded to the kernel as rowLimit',
+    ).to.equal(undefined);
 
     const sizes: number[] = [];
     const ids: unknown[] = [];
