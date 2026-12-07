@@ -18,6 +18,8 @@ import IClientContext from '../contracts/IClientContext';
 import { ConnectionOptions, OpenSessionRequest } from '../contracts/IDBSQLClient';
 import { InternalConnectionOptions } from '../contracts/InternalConnectionOptions';
 import { LogLevel } from '../contracts/IDBSQLLogger';
+import IAuthentication from '../connection/contracts/IAuthentication';
+import AuthenticationError from '../errors/AuthenticationError';
 import HiveDriverError from '../errors/HiveDriverError';
 import { serializeQueryTags } from '../utils';
 import { getKernelNative, KernelNativeBinding, KernelConnection } from './KernelNativeLoader';
@@ -27,6 +29,7 @@ import {
   buildKernelRetryOptions,
   buildKernelTelemetryOptions,
   KernelNativeConnectionOptions,
+  toKernelHeaderEntries,
 } from './KernelAuth';
 import { installKernelLogBridge } from './KernelLogging';
 import KernelSessionBackend from './KernelSessionBackend';
@@ -78,6 +81,9 @@ export default class KernelBackend implements IBackend {
 
   private nativeOptions?: KernelNativeConnectionOptions;
 
+  // The client's provider for `authMode: 'External'` (the same one Thrift uses).
+  private authProvider?: IAuthentication;
+
   // Drops the kernel-log level-change listener on close. No-op until connect()
   // installs the bridge (and a no-op closure if the logger/binding can't
   // retarget at runtime).
@@ -100,6 +106,16 @@ export default class KernelBackend implements IBackend {
       ...buildKernelRetryOptions(this.context.getConfig()),
       ...buildKernelTelemetryOptions(this.context.getConfig(), options, this.context.getLogger()),
     };
+
+    if (this.nativeOptions.authMode === 'External') {
+      this.authProvider = this.context.getAuthProvider?.();
+      if (!this.authProvider) {
+        throw new AuthenticationError(
+          `kernel backend: authType '${options.authType}' requires its provider ` +
+            '(`provider`, `tokenProvider` or `getToken`).',
+        );
+      }
+    }
 
     // Bridge the Rust kernel's `tracing` logs into the SAME `DBSQLLogger` the
     // driver logs through, so logs from all three layers (driver, napi shim,
@@ -179,6 +195,13 @@ export default class KernelBackend implements IBackend {
       }
     }
 
+    // The kernel calls this for the headers of every request, retries included.
+    const { authProvider } = this;
+    const headerProvider =
+      sessionOptions.authMode === 'External' && authProvider
+        ? async () => toKernelHeaderEntries(await authProvider.authenticate())
+        : undefined;
+
     let nativeConnection: KernelConnection;
     try {
       // `KernelNativeConnectionOptions.authMode` is a string-literal union
@@ -187,9 +210,10 @@ export default class KernelBackend implements IBackend {
       // is avoided). The literal values are byte-identical to the enum's, so
       // the only divergence is TS's const-enum strictness; cast to the
       // binding's parameter type at this single boundary.
-      nativeConnection = (await this.binding.openSession(
-        sessionOptions as unknown as Parameters<KernelNativeBinding['openSession']>[0],
-      )) as KernelConnection;
+      const nativeOpts = sessionOptions as unknown as Parameters<KernelNativeBinding['openSession']>[0];
+      nativeConnection = (await (headerProvider
+        ? this.binding.openSession(nativeOpts, headerProvider)
+        : this.binding.openSession(nativeOpts))) as KernelConnection;
     } catch (err) {
       throw decodeNapiKernelError(err);
     }
@@ -205,6 +229,7 @@ export default class KernelBackend implements IBackend {
     // No backend-level resources to release — each `KernelSessionBackend`
     // owns its own napi `Connection` lifecycle.
     this.nativeOptions = undefined;
+    this.authProvider = undefined;
 
     // Stop retargeting the (process-global) kernel log level from this backend's
     // logger; the kernel sink itself is process-global and is replaced by the

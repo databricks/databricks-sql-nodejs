@@ -2,13 +2,16 @@
 
 ## Unreleased
 
+- Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
 - Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
+- Honor client and per-statement `useLZ4Compression` in the kernel backend. The platform-specific `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#511.
 - Release completed Thrift CloudFetch body-reader listeners so idle connections do not retain downloaded result buffers.
 - **Behavior change:** Thrift `getSchema()` and `getResultMetadata().schema` return `{ columns: [] }` for statements without output columns when Arrow metadata has no fields. Check `columns.length` before indexing. `getMetadata()` and responses without Arrow metadata (including `arrowEnabled: false` and older protocols) retain the `Result STRING` placeholder. (#651)
 - Fix `fetchAll()` and `fetchChunk()` hanging on column-based results with an empty or missing schema. (#651)
 - Kernel backend: support SOCKS proxies through the `proxy` option.
 - Kernel backend: `retryDelayMin`, `retryDelayMax` and `retriesTimeout` keep sub-second precision (for example `retryDelayMin: 200` waits 0.2 s instead of 0 s), as on Thrift. This needs `@databricks/databricks-sql-kernel-*` packages from a kernel release that accepts fractional retry seconds.
+- Upgrade the mocha (12) and nyc (18) test tooling and update locked `glob` and `minimatch` versions to remediate security findings.
 
 ## 3.1.0
 

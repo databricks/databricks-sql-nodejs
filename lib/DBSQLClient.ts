@@ -802,7 +802,12 @@ export default class DBSQLClient extends EventEmitter implements IDBSQLClient, I
     // surface a misleading "backend not implemented" / partial-state error
     // instead of the accurate "DBSQLClient: not connected".
     try {
-      await backend.connect(options);
+      // The deprecated second argument takes precedence over authType on Thrift.
+      // Preserve that precedence for direct kernel connections and Reyden fallback.
+      const backendOptions = authProvider
+        ? { ...options, authType: 'custom' as const, provider: authProvider }
+        : options;
+      await backend.connect(backendOptions);
     } catch (err) {
       // `IBackend.close()` is documented as safe on a partially-initialized
       // backend; best-effort cleanup so we don't leak sockets / state.
