@@ -41,10 +41,18 @@ const DEFAULT_SCOPE = 'sql';
 const DEFAULT_EXCHANGED_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 /**
- * How often the exchange is re-attempted after a failure (5 minutes). In
- * between, the original token is served from the fallback cache.
+ * How long to wait before re-attempting the exchange after it was rejected
+ * (5 minutes). In between, the original token is served from the fallback
+ * cache.
  */
 const FALLBACK_RETRY_INTERVAL_MS = 5 * 60 * 1000;
+
+/**
+ * How long to wait before re-attempting the exchange after a transient failure
+ * (a retryable status, a network error or a timeout) that outlasted the
+ * in-request retries (30 seconds).
+ */
+const TRANSIENT_RETRY_INTERVAL_MS = 30 * 1000;
 
 /**
  * Timeout for token exchange requests in milliseconds.
@@ -86,10 +94,12 @@ class TokenExchangeError extends Error {
  *
  * The exchanged token is cached and reused while the subject token is unchanged
  * and the exchanged token is not near expiry, so repeated calls do not trigger
- * a network exchange every time. When the exchange fails (and
- * `returnOriginalTokenOnFailure` is enabled), the original token is cached as a
- * fallback so the exchange is re-attempted at most once per
- * `FALLBACK_RETRY_INTERVAL_MS`, mirroring the Python driver.
+ * a network exchange every time. When a refresh fails, the current exchanged
+ * token keeps being used until it expires. Otherwise, when the exchange fails
+ * (and `returnOriginalTokenOnFailure` is enabled), the original token is cached
+ * as a fallback. Either way the exchange is re-attempted after
+ * `TRANSIENT_RETRY_INTERVAL_MS` for a transient failure and
+ * `FALLBACK_RETRY_INTERVAL_MS` otherwise.
  */
 export default class FederationProvider implements ITokenProvider {
   private readonly baseProvider: ITokenProvider;
@@ -109,10 +119,15 @@ export default class FederationProvider implements ITokenProvider {
 
   /**
    * The fallback (original) token served after a failed exchange, keyed by the
-   * subject token, with the time it was cached so the exchange is re-attempted
-   * at most once per `FALLBACK_RETRY_INTERVAL_MS`.
+   * subject token, with the time from which the exchange is re-attempted.
    */
-  private cachedFallback: { subjectToken: string; token: Token; cachedAt: number } | null = null;
+  private cachedFallback: { subjectToken: string; token: Token; retryAt: number } | null = null;
+
+  /**
+   * After a failed refresh, the time from which the refresh is re-attempted.
+   * Until then the cached exchanged token is served while it is still valid.
+   */
+  private refreshRetryAt = 0;
 
   /** In-flight exchange, shared by concurrent callers for the same subject token. */
   private exchangePromise: Promise<Token> | null = null;
@@ -125,7 +140,7 @@ export default class FederationProvider implements ITokenProvider {
    * @param databricksHost - The Databricks workspace host URL
    * @param options - Optional configuration
    * @param options.clientId - Client ID for M2M/service principal federation
-   * @param options.returnOriginalTokenOnFailure - Return original token if exchange fails, cached for up to 5 minutes before the exchange is re-attempted (default: true)
+   * @param options.returnOriginalTokenOnFailure - Return original token if exchange fails, cached until the exchange is re-attempted (30 seconds after a transient failure, 5 minutes otherwise) (default: true)
    * @param options.refreshThresholdMs - Re-exchange tokens this many ms before expiry (default: 5 minutes)
    * @param options.getAgent - Agent for the exchange request, so the connection's proxy and TLS options apply
    */
@@ -163,7 +178,7 @@ export default class FederationProvider implements ITokenProvider {
     }
 
     // After a failed exchange, serve the original token from the fallback
-    // cache so the exchange is re-attempted at most once per fallback TTL.
+    // cache until the exchange is due to be re-attempted.
     const fallback = this.getCachedFallback(token.accessToken);
     if (fallback) {
       return fallback;
@@ -227,7 +242,15 @@ export default class FederationProvider implements ITokenProvider {
     if (!cached || cached.subjectToken !== subjectToken) {
       return undefined;
     }
-    return this.isNearExpiry(cached.token) ? undefined : cached.token;
+    if (!this.isNearExpiry(cached.token)) {
+      return cached.token;
+    }
+    // A refresh failed recently: keep serving the exchanged token while it is
+    // still valid, instead of re-attempting on every call.
+    if (Date.now() < this.refreshRetryAt && !cached.token.isExpired()) {
+      return cached.token;
+    }
+    return undefined;
   }
 
   /**
@@ -245,7 +268,7 @@ export default class FederationProvider implements ITokenProvider {
 
   /**
    * Returns the cached fallback (original) token if it was cached for the
-   * given subject token and is still within the fallback retry interval, the
+   * given subject token, the exchange is not yet due to be re-attempted, the
    * subject token itself is not near expiry, and the subject token has not
    * changed.
    * @param subjectToken - The current subject token's access token
@@ -257,7 +280,7 @@ export default class FederationProvider implements ITokenProvider {
     if (!cached || cached.subjectToken !== subjectToken) {
       return undefined;
     }
-    if (Date.now() - cached.cachedAt >= FALLBACK_RETRY_INTERVAL_MS) {
+    if (Date.now() >= cached.retryAt) {
       return undefined;
     }
     return this.isNearExpiry(cached.token) ? undefined : cached.token;
@@ -265,13 +288,18 @@ export default class FederationProvider implements ITokenProvider {
 
   /**
    * Exchanges the token and caches the result on success. When the exchange
-   * fails and `returnOriginalTokenOnFailure` is enabled, the original token is
-   * cached as a fallback so the exchange is re-attempted at most once per
-   * `FALLBACK_RETRY_INTERVAL_MS`. With `returnOriginalTokenOnFailure`
-   * disabled, failures are thrown and nothing is cached.
+   * fails while an exchanged token for the same subject is still valid (a
+   * failed refresh), that token is returned. Otherwise, with
+   * `returnOriginalTokenOnFailure` enabled, the original token is cached as a
+   * fallback. In both cases the exchange is re-attempted after
+   * `TRANSIENT_RETRY_INTERVAL_MS` for a transient failure and
+   * `FALLBACK_RETRY_INTERVAL_MS` otherwise. With `returnOriginalTokenOnFailure`
+   * disabled and no valid exchanged token, failures are thrown and nothing is
+   * cached.
    * @param token - The subject token to exchange
-   * @returns The exchanged token, or the original token on failure when
-   *          `returnOriginalTokenOnFailure` is enabled
+   * @returns The exchanged token, a still-valid earlier exchanged token, or the
+   *          original token on failure when `returnOriginalTokenOnFailure` is
+   *          enabled
    */
   private async exchangeAndCache(token: Token): Promise<Token> {
     try {
@@ -283,14 +311,25 @@ export default class FederationProvider implements ITokenProvider {
         this.cachedExchange = { subjectToken: token.accessToken, token: exchanged };
         // A successful exchange replaces any fallback cache for this subject.
         this.cachedFallback = null;
+        this.refreshRetryAt = 0;
       }
       return exchanged;
     } catch (error) {
+      const tracked = this.exchangeSubjectToken === token.accessToken;
+      // A transient failure already outlasted the in-request retries, so it is
+      // re-attempted soon; a rejection is not expected to change quickly.
+      const retryAt =
+        Date.now() + (this.isRetryableError(error) ? TRANSIENT_RETRY_INTERVAL_MS : FALLBACK_RETRY_INTERVAL_MS);
+      // A failed refresh must not discard an exchanged token that still works.
+      const current = this.cachedExchange;
+      if (tracked && current && current.subjectToken === token.accessToken && !current.token.isExpired()) {
+        this.refreshRetryAt = retryAt;
+        return current.token;
+      }
       if (this.returnOriginalTokenOnFailure) {
-        // Cache the fallback so the exchange is re-attempted at most once per
-        // FALLBACK_RETRY_INTERVAL_MS instead of on every call.
-        if (this.exchangeSubjectToken === token.accessToken) {
-          this.cachedFallback = { subjectToken: token.accessToken, token, cachedAt: Date.now() };
+        // Cache the fallback so the exchange is not re-attempted on every call.
+        if (tracked) {
+          this.cachedFallback = { subjectToken: token.accessToken, token, retryAt };
         }
         return token;
       }
