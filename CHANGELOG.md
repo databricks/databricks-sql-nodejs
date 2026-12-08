@@ -4,6 +4,7 @@
 
 - Upgrade the kernel backend to [kernel 1.6.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.6.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it. Metadata preserves null or empty table types instead of defaulting them to `TABLE`.
 - Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`.
+- With token federation enabled, the exchanged token is now cached and reused until it nears expiry or the subject token changes, instead of exchanging a new token on every request. When the exchange fails, the original token is used and the exchange is retried after 30 seconds for a transient failure or 5 minutes otherwise; a failed refresh keeps the current exchanged token until it expires.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
 - Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets; an invalid port or host fails with a `ParameterError`.
 - Honor client and per-statement `useLZ4Compression` in the kernel backend.
