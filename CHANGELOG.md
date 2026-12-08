@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-- With token federation enabled, the exchanged token is now cached and reused until it nears expiry or the subject token changes, instead of exchanging a new token on every request. When the exchange fails, the original token is served from a cache for up to 5 minutes and the exchange is retried at most that often.
+- Upgrade the kernel backend to [kernel 1.6.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.6.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it. Metadata preserves null or empty table types instead of defaulting them to `TABLE`.
+- Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`.
+- With token federation enabled, the exchanged token is now cached and reused until it nears expiry or the subject token changes, instead of exchanging a new token on every request. When the exchange fails, the original token is used and the exchange is retried after 30 seconds for a transient failure or 5 minutes otherwise; a failed refresh keeps the current exchanged token until it expires.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
-- Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets, an invalid port or host fails with a `ParameterError`, and the published `@databricks/databricks-sql-kernel-*` native packages must be bumped to a release that includes databricks/databricks-sql-kernel#505, since older packages ignore `port`.
+- Kernel backend: `port` is passed to the kernel as is, so a custom port works over HTTPS as on Thrift. IPv6 hosts need brackets; an invalid port or host fails with a `ParameterError`.
+- Honor client and per-statement `useLZ4Compression` in the kernel backend.
 - Release completed Thrift CloudFetch body-reader listeners so idle connections do not retain downloaded result buffers.
 - **Behavior change:** Thrift `getSchema()` and `getResultMetadata().schema` return `{ columns: [] }` for statements without output columns when Arrow metadata has no fields. Check `columns.length` before indexing. `getMetadata()` and responses without Arrow metadata (including `arrowEnabled: false` and older protocols) retain the `Result STRING` placeholder. (#651)
 - Fix `fetchAll()` and `fetchChunk()` hanging on column-based results with an empty or missing schema. (#651)
 - Kernel backend: support SOCKS proxies through the `proxy` option.
+- Upgrade the mocha (12) and nyc (18) test tooling and update locked `glob` and `minimatch` versions to remediate security findings.
 
 ## 3.1.0
 

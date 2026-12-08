@@ -96,32 +96,26 @@ describe('KernelAuth — PAT auth options builder', () => {
       expect(native.authMode).to.equal('OAuthU2m');
     });
 
-    it('rejects token-provider with a clear unsupported-mode error', () => {
-      const opts: ConnectionOptions = {
-        host: 'example.cloud.databricks.com',
-        path: '/sql/1.0/warehouses/abc',
-        authType: 'token-provider',
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        tokenProvider: { getToken: async () => 'tok' } as any,
-      };
-
-      expect(() => buildKernelConnectionOptions(opts)).to.throw(
-        HiveDriverError,
-        /unsupported auth mode 'token-provider'/,
-      );
-    });
-
-    it('rejects external-token and custom auth modes', () => {
-      const authTypes = ['external-token', 'custom'] as const;
-      for (const authType of authTypes) {
+    it('maps custom, token-provider and external-token to External without a token or federation id', () => {
+      for (const authType of ['custom', 'token-provider', 'external-token'] as const) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         const opts = {
           host: 'h',
           path: '/p',
           authType,
+          enableTokenFederation: true,
+          federationClientId: 'fed-client',
         } as any;
-        expect(() => buildKernelConnectionOptions(opts)).to.throw(HiveDriverError, /unsupported auth mode/);
+        const native = buildKernelConnectionOptions(opts);
+        expect(native.authMode, authType).to.equal('External');
+        expect(native, authType).to.not.have.any.keys('token', 'identityFederationClientId');
       }
+    });
+
+    it('rejects an unknown auth mode with a clear unsupported-mode error', () => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const opts = { host: 'h', path: '/p', authType: 'bogus' } as any;
+      expect(() => buildKernelConnectionOptions(opts)).to.throw(HiveDriverError, /unsupported auth mode 'bogus'/);
     });
   });
 
