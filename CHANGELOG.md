@@ -11,7 +11,7 @@
 - **Behavior change:** Thrift `getSchema()` and `getResultMetadata().schema` return `{ columns: [] }` for statements without output columns when Arrow metadata has no fields. Check `columns.length` before indexing. `getMetadata()` and responses without Arrow metadata (including `arrowEnabled: false` and older protocols) retain the `Result STRING` placeholder. (#651)
 - Fix `fetchAll()` and `fetchChunk()` hanging on column-based results with an empty or missing schema. (#651)
 - Kernel backend: support SOCKS proxies through the `proxy` option.
-- Kernel backend: `retryDelayMin`, `retryDelayMax` and `retriesTimeout` keep sub-second precision (for example `retryDelayMin: 200` waits 0.2 s instead of 0 s), as on Thrift. This needs `@databricks/databricks-sql-kernel-*` packages from a kernel release that accepts fractional retry seconds.
+- Kernel backend: `retryDelayMin`, `retryDelayMax` and `retriesTimeout` keep sub-second precision (for example `retryDelayMin: 200` is no longer truncated to 0 s), as on Thrift.
 - Upgrade the mocha (12) and nyc (18) test tooling and update locked `glob` and `minimatch` versions to remediate security findings.
 
 ## 3.1.0
