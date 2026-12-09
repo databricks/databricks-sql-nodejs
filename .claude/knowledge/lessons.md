@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-09 -->
 
 ## Configuration and authentication
 - L-0001 (3×, #457): Trace option support through DBSQLClient, auth adapters and each transport. Type declarations and class comments do not establish forwarding; shared preparation can precede backend-specific filtering.
@@ -28,7 +28,7 @@
 
 ## Native packages and public compatibility
 - L-0023 (4×, #505 #513 #514): New native fields need published binding support. Land router capability/version checks and all platform optionalDependency pins together; source-only KERNEL_REV bumps or accepted TypeScript fields do not ship support.
-- L-0024 (2×, #514 #506 #528): Regenerate native index.d.ts from the pinned build and review its contract changes. Mocked JS tests cannot verify ABI behavior or live-server compatibility.
+- L-0024 (3×, #670 #514 #506): When kernel pins change, rerun npm run build:native from the pinned kernel and commit regenerated native index.js and index.d.ts so per-platform binding versions match; review contract changes. Mocked JS tests cannot verify ABI or live-server behavior.
 - L-0025 (1×, #514): Changelog entries for source-only native features must state the required follow-up published package bump and reference the kernel change.
 - L-0026 (3×, #516 #522 #538): Public package-lock resolved URLs must use registry.npmjs.org after internal-mirror installs; integrity hashes remain content-addressed.
 - L-0027 (1×, #523): Check sibling Python/Go driver semantics when changing cross-cutting SQLSTATE, caching or recovery behavior.
