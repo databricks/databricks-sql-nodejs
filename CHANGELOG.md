@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Align the kernel backend packages with [kernel 1.7.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.7.0); the Node.js binding and Rust core are unchanged from 1.6.0.
 - Upgrade the kernel backend to [kernel 1.6.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.6.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it. Metadata preserves null or empty table types instead of defaulting them to `TABLE`.
 - Kernel backend: `authType: 'custom'`, `'token-provider'` and `'external-token'` now work, including `enableTokenFederation`; the deprecated second-argument provider also takes precedence over `authType`.
 - Preserve wide negative DECIMAL values exactly with `preserveBigNumericPrecision: true`, including nested arrays and structs, on both backends. The default number conversion is unchanged.
