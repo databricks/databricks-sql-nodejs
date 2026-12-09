@@ -992,13 +992,14 @@ export interface ConnectionOptions {
    * budget). Mirrors the pyo3 binding's `retry_*` kwargs so the Node.js
    * driver can forward the same retry knobs the Python connector does.
    *
-   * Lower bound of the exponential backoff (also clamps a server
-   * `Retry-After`). Maps onto [`HttpConfig::retry_min_wait`].
+   * Lower bound of the exponential backoff (also the floor for a server
+   * `Retry-After`), in seconds; fractions are kept. Maps onto
+   * [`HttpConfig::retry_min_wait`].
    */
   retryMinWaitSecs?: number
   /**
-   * Upper bound of the exponential backoff. Maps onto
-   * [`HttpConfig::retry_max_wait`].
+   * Upper bound of the exponential backoff, in seconds; fractions are
+   * kept. Maps onto [`HttpConfig::retry_max_wait`].
    */
   retryMaxWaitSecs?: number
   /**
@@ -1010,8 +1011,9 @@ export interface ConnectionOptions {
    */
   retryMaxAttempts?: number
   /**
-   * Overall retry budget in whole seconds. Maps onto
-   * [`HttpConfig::overall_timeout`].
+   * Overall retry budget in seconds; fractions are kept. Maps onto
+   * [`HttpConfig::overall_timeout`]. A negative or non-finite value for any
+   * of the three seconds fields is rejected with `InvalidArg`.
    */
   retryOverallTimeoutSecs?: number
   /**

@@ -100,7 +100,7 @@ export default class KernelBackend implements IBackend {
     // Forward the driver's retry config to the kernel, which owns the retry
     // loop on the kernel path. This keeps kernel and Thrift governed by one retry
     // config (the same `ClientConfig` knobs the Thrift `HttpRetryPolicy` reads),
-    // converted from the connector's milliseconds to the kernel's whole seconds.
+    // converted from the connector's milliseconds to (fractional) seconds.
     this.nativeOptions = {
       ...buildKernelConnectionOptions(options),
       ...buildKernelRetryOptions(this.context.getConfig()),

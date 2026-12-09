@@ -467,7 +467,7 @@ describe('KernelAuth retry options — buildKernelRetryOptions', () => {
     retryDelayMax: 60 * 1000,
   };
 
-  it('converts the connector ms knobs to the kernel whole-second kwargs', () => {
+  it('converts whole-second ms knobs to the same integer kernel seconds as before', () => {
     const r = buildKernelRetryOptions(defaults);
     expect(r.retryMinWaitSecs).to.equal(1); // 1000ms
     expect(r.retryMaxWaitSecs).to.equal(60); // 60000ms
@@ -479,10 +479,27 @@ describe('KernelAuth retry options — buildKernelRetryOptions', () => {
     expect(buildKernelRetryOptions({ ...defaults, retryMaxAttempts: 0 }).retryMaxAttempts).to.equal(0);
   });
 
-  it('rounds sub-second delays to the nearest second (kernel granularity)', () => {
-    const r = buildKernelRetryOptions({ ...defaults, retryDelayMin: 1500, retryDelayMax: 2400 });
-    expect(r.retryMinWaitSecs).to.equal(2); // 1.5s → 2
-    expect(r.retryMaxWaitSecs).to.equal(2); // 2.4s → 2
+  it('keeps sub-second precision instead of rounding to whole seconds', () => {
+    const r = buildKernelRetryOptions({ ...defaults, retryDelayMin: 1500, retryDelayMax: 2400, retriesTimeout: 2500 });
+    expect(r.retryMinWaitSecs).to.equal(1.5);
+    expect(r.retryMaxWaitSecs).to.equal(2.4);
+    expect(r.retryOverallTimeoutSecs).to.equal(2.5);
+  });
+
+  it('never turns a small positive retryDelayMin into 0 s', () => {
+    expect(buildKernelRetryOptions({ ...defaults, retryDelayMin: 500 }).retryMinWaitSecs).to.equal(0.5);
+    expect(buildKernelRetryOptions({ ...defaults, retryDelayMin: 200 }).retryMinWaitSecs).to.equal(0.2);
+    expect(buildKernelRetryOptions({ ...defaults, retryDelayMin: 1 }).retryMinWaitSecs).to.equal(0.001);
+  });
+
+  it('omits non-finite knobs so the kernel keeps its defaults', () => {
+    const r = buildKernelRetryOptions({
+      retryMaxAttempts: NaN,
+      retriesTimeout: Infinity,
+      retryDelayMin: -Infinity,
+      retryDelayMax: undefined,
+    });
+    expect(r).to.deep.equal({});
   });
 
   it('clamps negative/garbage inputs into the napi u32 range', () => {
