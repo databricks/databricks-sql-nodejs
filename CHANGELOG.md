@@ -1,5 +1,9 @@
 # Release History
 
+## Unreleased
+
+- Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set. Local paths, with symlinks resolved, must be within the allowed paths. Requires the `@databricks/databricks-sql-kernel-*` packages from a kernel release that includes databricks/databricks-sql-kernel#552.
+
 ## 3.2.0
 
 - Upgrade the kernel backend to [kernel 1.7.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.7.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it.

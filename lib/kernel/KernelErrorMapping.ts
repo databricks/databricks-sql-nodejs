@@ -1,7 +1,9 @@
+import { getSystemErrorMap } from 'util';
 import HiveDriverError from '../errors/HiveDriverError';
 import AuthenticationError from '../errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../errors/OperationStateError';
 import ParameterError from '../errors/ParameterError';
+import StagingError from '../errors/StagingError';
 
 /**
  * Sentinel prefix the napi binding's `napi_err_from_kernel` puts on
@@ -240,6 +242,42 @@ function boundCauseMessage(text: string): string {
   return text.length > MAX_CAUSE_MESSAGE_LENGTH ? `${text.slice(0, MAX_CAUSE_MESSAGE_LENGTH - 1)}…` : text;
 }
 
+const LOCAL_ERROR_KIND_CODES: Record<string, string> = {
+  NotFound: 'ENOENT',
+  PermissionDenied: 'EACCES',
+  AlreadyExists: 'EEXIST',
+  NotADirectory: 'ENOTDIR',
+  IsADirectory: 'EISDIR',
+};
+
+/**
+ * The error for a failed Volume transfer, or `undefined` for any other kernel
+ * error. A local file error is shaped like the `fs` error the Thrift backend
+ * raises; any other Volume error is a `StagingError`.
+ */
+function volumeTransferError(envelope: Record<string, unknown>, message: string): Error | undefined {
+  if (typeof envelope.localPath === 'string') {
+    const systemErrors = getSystemErrorMap();
+    // Node's error numbers are the negated errno on Unix; Windows reports a
+    // Windows error code, so there the name comes from the error kind.
+    const osError = envelope.localOsError;
+    const fromOs =
+      process.platform !== 'win32' && typeof osError === 'number' ? systemErrors.get(-osError)?.[0] : undefined;
+    const kind = typeof envelope.localErrorKind === 'string' ? envelope.localErrorKind : '';
+    const code = fromOs ?? LOCAL_ERROR_KIND_CODES[kind] ?? 'EIO';
+    const errno = [...systemErrors].find(([, [name]]) => name === code)?.[0];
+    return Object.assign(new Error(message), { code, errno, path: envelope.localPath });
+  }
+  if (typeof envelope.errorCode === 'string' && envelope.errorCode.startsWith('VOLUME_')) {
+    const error = new StagingError(message);
+    if (typeof envelope.sqlState === 'string') {
+      defineErrorMetadata(error, 'sqlState', envelope.sqlState);
+    }
+    return error;
+  }
+  return undefined;
+}
+
 /**
  * Decode a napi-binding error into the typed JS error class.
  *
@@ -311,7 +349,8 @@ export function decodeNapiKernelError(err: unknown): Error {
   const msg = envelope.message as string;
   const sqlState = typeof envelope.sqlState === 'string' ? envelope.sqlState : undefined;
 
-  const jsErr = mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
+  const jsErr =
+    volumeTransferError(envelope, msg) ?? mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
 
   const meta = buildKernelMetadata(envelope);
   // Skip the namespace attachment entirely when no fields validated

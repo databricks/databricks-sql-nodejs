@@ -1105,6 +1105,16 @@ describe('KernelSessionBackend', () => {
     expect((connection.lastOptions as { queryTimeoutSecs?: number } | undefined)?.queryTimeoutSecs).to.equal(undefined);
   });
 
+  it('executeStatement forwards stagingAllowedLocalPath as volumeAllowedPaths', async () => {
+    const connection = new FakeNativeConnection();
+    const session = makeSession(connection);
+    const volumeAllowedPaths = () => (connection.lastOptions as { volumeAllowedPaths?: string[] }).volumeAllowedPaths;
+    await session.executeStatement('GET', { stagingAllowedLocalPath: '/tmp' });
+    expect(volumeAllowedPaths()).to.deep.equal(['/tmp']);
+    await session.executeStatement('GET', {});
+    expect(volumeAllowedPaths()).to.equal(undefined);
+  });
+
   it('executeStatement forwards rowLimit', async () => {
     const connection = new FakeNativeConnection();
     const session = makeSession(connection);
@@ -1166,13 +1176,10 @@ describe('KernelSessionBackend', () => {
 
   // Unsupported-on-kernel per-statement HINTS are NO-OPs (not errors) so Thrift-
   // targeted call sites are drop-in on the kernel path. They are kernel-governed
-  // hints (useCloudFetch) or an unexposed feature
-  // (staging); ignoring them can't change results. (Parameter binding is NOT here
-  // — a dropped param would change results, so it still throws; asserted above.)
-  for (const { name, options } of [
-    { name: 'useCloudFetch', options: { useCloudFetch: true } },
-    { name: 'stagingAllowedLocalPath', options: { stagingAllowedLocalPath: '/tmp' } },
-  ] as const) {
+  // hints (useCloudFetch); ignoring them can't change results. (Parameter binding
+  // is NOT here — a dropped param would change results, so it still throws;
+  // asserted above.)
+  for (const { name, options } of [{ name: 'useCloudFetch', options: { useCloudFetch: true } }] as const) {
     it(`executeStatement ignores unsupported ${name} (no-op, does not throw)`, async () => {
       const connection = new FakeNativeConnection();
       const session = makeSession(connection);

@@ -1,4 +1,5 @@
 import { expect } from 'chai';
+import { getSystemErrorName } from 'util';
 import {
   mapKernelErrorToJsError,
   decodeNapiKernelError,
@@ -10,6 +11,7 @@ import HiveDriverError from '../../../lib/errors/HiveDriverError';
 import AuthenticationError from '../../../lib/errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../../../lib/errors/OperationStateError';
 import ParameterError from '../../../lib/errors/ParameterError';
+import StagingError from '../../../lib/errors/StagingError';
 
 describe('KernelErrorMapping.mapKernelErrorToJsError', () => {
   // The 13 kernel ErrorCode variants — kept in sync with src/kernel_error.rs:66-134.
@@ -370,5 +372,42 @@ describe('KernelErrorMapping.decodeNapiKernelError — cause chain', () => {
     const err = decodeNapiKernelError(plain) as Error & { cause?: unknown };
     expect(err).to.equal(plain);
     expect(err.cause).to.equal(undefined);
+  });
+});
+
+describe('KernelErrorMapping.decodeNapiKernelError — Volume transfers', () => {
+  const decode = (envelope: Record<string, unknown>) =>
+    decodeNapiKernelError(new Error(`__databricks_error__:${JSON.stringify(envelope)}`));
+
+  // Windows reports Windows error codes, so there only the error kind names the error.
+  for (const [localOsError, localErrorKind, expected] of [
+    [28, 'Other', process.platform === 'win32' ? 'EIO' : 'ENOSPC'],
+    [undefined, 'NotFound', 'ENOENT'],
+  ] as const) {
+    it(`shapes a local file error like a Node fs error (${localOsError}/${localErrorKind})`, () => {
+      const error = decode({
+        code: 'Io',
+        message: 'local file failed: /allowed/file',
+        errorCode: 'VOLUME_LOCAL_FILE_ERROR',
+        localOsError,
+        localErrorKind,
+        localPath: '/allowed/file',
+      }) as NodeJS.ErrnoException;
+      expect(error.code).to.equal(expected);
+      expect(getSystemErrorName(error.errno as number)).to.equal(expected);
+      expect(error.path).to.equal('/allowed/file');
+    });
+  }
+
+  it('raises StagingError for any other failed transfer', () => {
+    const error = decode({
+      code: 'NotFound',
+      message: 'Volume storage request failed: HTTP 404',
+      errorCode: 'VOLUME_STORAGE_HTTP_ERROR',
+      sqlState: 'HY000',
+    });
+    expect(error).to.be.instanceOf(StagingError);
+    expect(error.message).to.equal('Volume storage request failed: HTTP 404');
+    expect(error).to.have.property('sqlState', 'HY000');
   });
 });
