@@ -6,7 +6,7 @@ type Lz4Napi = {
   decompressFrameSync(data: Buffer): Buffer;
 };
 
-// Stable interface used across the driver (lib call sites do `LZ4()!.decode(buf)`).
+// Arrow handlers use decodeChunks to avoid concatenating decoded frames.
 export interface LZ4Codec {
   encode(data: Buffer): Buffer;
   decode(data: Buffer): Buffer;
