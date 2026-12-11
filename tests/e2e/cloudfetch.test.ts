@@ -112,6 +112,7 @@ describe('CloudFetch', () => {
     try {
       await client.connect({ host: config.host, path: config.path, token: config.token });
       session = await client.openSession({ initialCatalog: config.catalog, initialSchema: config.schema });
+      // Keep the compressed result large enough to exercise CloudFetch.
       const queriedRowsCount = 250000;
       operation = await session.executeStatement(
         `
@@ -119,6 +120,7 @@ describe('CloudFetch', () => {
         FROM range(${queriedRowsCount})
         ORDER BY id
       `,
+        // Disable DirectResults so fetching exercises the CloudFetch handler.
         { maxRows: null, useCloudFetch: true },
       );
       await operation.finished();

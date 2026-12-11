@@ -1,3 +1,4 @@
+// Arrow and CloudFetch payloads require LZ4 frames, so use the native frame APIs.
 import HiveDriverError from '../errors/HiveDriverError';
 
 type Lz4Napi = {
@@ -40,6 +41,7 @@ function decodeChunks(data: Buffer, napi: Lz4Napi): Array<Buffer> {
       }
       if (flags & 0x04) advance(4);
 
+      // lz4-napi returns owned buffers; Buffer.from would copy every decoded frame.
       decoded.push(napi.decompressFrameSync(data.subarray(start, offset)));
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
