@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set. Local paths, with symlinks resolved, must be within the allowed paths. Requires the `@databricks/databricks-sql-kernel-*` packages from a kernel release that includes databricks/databricks-sql-kernel#552.
+- Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set.
 
 ## 3.2.0
 

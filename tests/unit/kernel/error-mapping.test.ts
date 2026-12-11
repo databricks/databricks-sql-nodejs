@@ -379,7 +379,7 @@ describe('KernelErrorMapping.decodeNapiKernelError — Volume transfers', () => 
   const decode = (envelope: Record<string, unknown>) =>
     decodeNapiKernelError(new Error(`__databricks_error__:${JSON.stringify(envelope)}`));
 
-  // Windows reports Windows error codes, so there only the error kind names the error.
+  // 28 is ENOSPC on Unix; on Windows it is no file error code, so the error kind names it.
   for (const [localOsError, localErrorKind, expected] of [
     [28, 'Other', process.platform === 'win32' ? 'EIO' : 'ENOSPC'],
     [undefined, 'NotFound', 'ENOENT'],
@@ -398,6 +398,30 @@ describe('KernelErrorMapping.decodeNapiKernelError — Volume transfers', () => 
       expect(error.path).to.equal('/allowed/file');
     });
   }
+
+  it('names a Windows error code as Node fs does there', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform') as PropertyDescriptor;
+    Object.defineProperty(process, 'platform', { value: 'win32' });
+    try {
+      for (const [localOsError, localErrorKind, expected] of [
+        [112, 'StorageFull', 'ENOSPC'],
+        [5, 'PermissionDenied', 'EPERM'],
+        [9999, 'NotFound', 'ENOENT'],
+      ] as const) {
+        const error = decode({
+          code: 'Io',
+          message: 'local file failed: C:\\allowed\\file',
+          errorCode: 'VOLUME_LOCAL_FILE_ERROR',
+          localOsError,
+          localErrorKind,
+          localPath: 'C:\\allowed\\file',
+        }) as NodeJS.ErrnoException;
+        expect(error.code, String(localOsError)).to.equal(expected);
+      }
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
 
   it('raises StagingError for any other failed transfer', () => {
     const error = decode({
