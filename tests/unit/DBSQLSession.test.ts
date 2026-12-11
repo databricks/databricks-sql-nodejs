@@ -165,12 +165,7 @@ describe('DBSQLSession', () => {
           }
 
           if (version >= TProtocolVersion.SPARK_CLI_SERVICE_PROTOCOL_V6) {
-            // Since cloud fetch is enabled, canDecompressLZ4Result should not be set
-            if (req.canDownloadResult === true) {
-              expect(req.canDecompressLZ4Result).to.not.be.true;
-            } else {
-              expect(req.canDecompressLZ4Result).to.be.true;
-            }
+            expect(req.canDecompressLZ4Result).to.be.true;
           } else {
             expect(req.canDecompressLZ4Result).to.not.be.true;
           }
@@ -194,7 +189,7 @@ describe('DBSQLSession', () => {
     });
 
     describe('LZ4 compression with cloud fetch', () => {
-      it('should not set canDecompressLZ4Result when cloud fetch is enabled (canDownloadResult=true)', async () => {
+      it('should set canDecompressLZ4Result when cloud fetch is enabled', async () => {
         const context = new ClientContextStub({ useLZ4Compression: true });
         const driver = sinon.spy(context.driver);
         const statement = 'SELECT * FROM table';
@@ -212,10 +207,27 @@ describe('DBSQLSession', () => {
         expect(driver.executeStatement.callCount).to.eq(1);
         const req = driver.executeStatement.firstCall.args[0];
 
-        // canDownloadResult should be true and canDecompressLZ4Result should NOT be set
         expect(req.canDownloadResult).to.be.true;
-        expect(req.canDecompressLZ4Result).to.not.be.true;
+        expect(req.canDecompressLZ4Result).to.be.true;
       });
+
+      for (const [clientLz4, statementLz4] of [
+        [false, undefined],
+        [true, false],
+        [false, true],
+      ]) {
+        it(`honors client=${clientLz4}, statement=${statementLz4} with cloud fetch`, async () => {
+          const context = new ClientContextStub({ useLZ4Compression: clientLz4 });
+          const execute = sinon.spy(context.driver, 'executeStatement');
+          const session = createSessionForTest({
+            handle: sessionHandleStub,
+            context,
+            serverProtocolVersion: TProtocolVersion.SPARK_CLI_SERVICE_PROTOCOL_V6,
+          });
+          await session.executeStatement('SELECT 1', { useCloudFetch: true, useLZ4Compression: statementLz4 });
+          expect(execute.firstCall.args[0].canDecompressLZ4Result).to.equal(statementLz4 ?? clientLz4);
+        });
+      }
 
       it('should set canDecompressLZ4Result when cloud fetch is disabled (canDownloadResult=false)', async () => {
         const context = new ClientContextStub({ useLZ4Compression: true });

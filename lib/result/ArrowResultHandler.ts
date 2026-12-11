@@ -52,7 +52,8 @@ export default class ArrowResultHandler implements IResultsProvider<ArrowBatch> 
     let totalRowCount = 0;
     rowSet?.arrowBatches?.forEach(({ batch, rowCount }) => {
       if (batch) {
-        batches.push(this.isLZ4Compressed ? LZ4()!.decode(batch) : batch);
+        const decoded = this.isLZ4Compressed ? LZ4()!.decodeChunks(batch) : [batch];
+        batches.push(...decoded);
         totalRowCount += rowCount.toNumber(true);
       }
     });
