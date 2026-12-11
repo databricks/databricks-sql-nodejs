@@ -10,6 +10,7 @@ import { TTableSchema, TTypeId } from '../../../thrift/TCLIService_types';
 import ClientContextStub from '../.stubs/ClientContextStub';
 
 import thriftSchemaAllNulls from './.stubs/thriftSchemaAllNulls';
+import HiveDriverError from '../../../lib/errors/HiveDriverError';
 
 function createSampleThriftSchema(columnName: string): TTableSchema {
   return {
@@ -87,6 +88,20 @@ function createSampleArrowBatch<T extends TypeMap>(...recordBatches: RecordBatch
 }
 
 describe('ArrowResultConverter', () => {
+  for (const batches of [[], [sampleArrowSchema], sampleArrowBatch]) {
+    it(`rejects a short Arrow result with ${batches.length} buffers`, async () => {
+      const source = new ResultsProviderStub([{ batches, rowCount: 2 }], emptyItem);
+      const converter = new ArrowResultConverter(new ClientContextStub(), source, { schema: sampleThriftSchema });
+      try {
+        await converter.fetchNext({ limit: 10000 });
+        expect.fail('Expected an incomplete result to fail');
+      } catch (error) {
+        expect(error).to.be.instanceOf(HiveDriverError);
+        expect((error as Error).message).to.include('Arrow row count mismatch');
+      }
+    });
+  }
+
   it('should convert data', async () => {
     const rowSetProvider = new ResultsProviderStub(
       [

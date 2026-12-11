@@ -1,5 +1,9 @@
 # Release History
 
+## Unreleased
+
+- Honor `useLZ4Compression` for Thrift CloudFetch results and decode all concatenated LZ4 frames. Incomplete frames and Arrow results with fewer rows than advertised now raise an error.
+
 ## 3.2.0
 
 - Upgrade the kernel backend to [kernel 1.7.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.7.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it.

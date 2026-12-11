@@ -1,28 +1,54 @@
-// LZ4 frame codec, backed by `lz4-napi`.
-//
-// Historical note: this driver previously depended on the unmaintained
-// `lz4` package (last published 2021), a node-gyp native addon with no
-// prebuilt binaries. It failed to compile on Node 22+, so it was silently
-// skipped as an optional dependency and LZ4-compressed results could not be
-// decoded. `lz4-napi` is maintained and ships prebuilt binaries for all
-// supported platforms/Node versions, so no local toolchain build is needed.
-//
-// The Databricks server sends LZ4-compressed Arrow/CloudFetch payloads in
-// the LZ4 **frame** format (magic 0x184D2204). `lz4-napi`'s
-// `compressFrameSync`/`decompressFrameSync` are byte-compatible with the
-// frames the old `lz4` package produced/consumed — verified by round-trip
-// and cross-decoding both directions. We expose the same `{ encode, decode }`
-// surface the rest of the driver already calls, so call sites are unchanged.
+// Arrow and CloudFetch payloads require LZ4 frames, so use the native frame APIs.
+import HiveDriverError from '../errors/HiveDriverError';
 
 type Lz4Napi = {
   compressFrameSync(data: Buffer): Buffer;
   decompressFrameSync(data: Buffer): Buffer;
 };
 
-// Stable interface used across the driver (lib call sites do `LZ4()!.decode(buf)`).
+// Arrow handlers use decodeChunks to avoid concatenating decoded frames.
 export interface LZ4Codec {
   encode(data: Buffer): Buffer;
   decode(data: Buffer): Buffer;
+  decodeChunks(data: Buffer): Array<Buffer>;
+}
+
+// lz4-napi stops at the first frame and can accept a missing end marker.
+// Bound each complete frame before letting the native codec validate and decode it.
+function decodeChunks(data: Buffer, napi: Lz4Napi): Array<Buffer> {
+  const decoded: Array<Buffer> = [];
+  let offset = 0;
+  const advance = (size: number) => {
+    offset += size;
+    if (offset > data.length) throw new Error('Truncated LZ4 frame');
+  };
+  do {
+    const start = offset;
+
+    try {
+      advance(7);
+      if (data.readUInt32LE(start) !== 0x184d2204) throw new Error('Invalid LZ4 frame magic');
+      const flags = data[start + 4];
+      if (flags & 0x08) advance(8);
+      if (flags & 0x01) advance(4);
+
+      for (;;) {
+        advance(4);
+        const blockSize = data.readUInt32LE(offset - 4);
+        if (blockSize === 0) break;
+        if (blockSize === 0x80000000) throw new Error('Invalid zero-length LZ4 block');
+        advance((blockSize & 0x7fffffff) + (flags & 0x10 ? 4 : 0));
+      }
+      if (flags & 0x04) advance(4);
+
+      // lz4-napi returns owned buffers; Buffer.from would copy every decoded frame.
+      decoded.push(napi.decompressFrameSync(data.subarray(start, offset)));
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new HiveDriverError(`LZ4 frame ${decoded.length} at offset ${start}: ${reason}`);
+    }
+  } while (offset < data.length);
+  return decoded;
 }
 
 function tryLoadLZ4Module(): LZ4Codec | undefined {
@@ -41,13 +67,13 @@ function tryLoadLZ4Module(): LZ4Codec | undefined {
     return undefined;
   }
 
-  // lz4-napi's frame APIs already return freshly-allocated, owned `Buffer`s
-  // (napi-rs materializes Node Buffers), so we return them directly rather
-  // than copying again with `Buffer.from` — decode runs on the CloudFetch
-  // hot path (once per Arrow batch).
   return {
     encode: (data: Buffer): Buffer => napi.compressFrameSync(data),
-    decode: (data: Buffer): Buffer => napi.decompressFrameSync(data),
+    decode: (data: Buffer): Buffer => {
+      const chunks = decodeChunks(data, napi);
+      return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+    },
+    decodeChunks: (data: Buffer): Array<Buffer> => decodeChunks(data, napi),
   };
 }
 

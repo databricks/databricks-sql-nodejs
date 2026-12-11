@@ -1,5 +1,7 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
+import fs from 'fs';
+import HiveDriverError from '../../../lib/errors/HiveDriverError';
 import getLZ4 from '../../../lib/utils/lz4';
 
 // Exercises the lz4 loader (lib/utils/lz4.ts), which now wraps `lz4-napi`
@@ -68,10 +70,11 @@ describe('lz4 module loader', function () {
   };
 
   it('exposes an { encode, decode } codec backed by lz4-napi frame APIs', () => {
-    // Fake lz4-napi: frame APIs the adapter calls.
+    const testData = Buffer.from('Hello, World!');
+    const frame = Buffer.from([4, 34, 77, 24, 96, 64, 130, 0, 0, 0, 0]);
     const fakeNapi = {
-      compressFrameSync: (buf: Buffer) => Buffer.from(`frame:${buf.toString()}`),
-      decompressFrameSync: (buf: Buffer) => Buffer.from(buf.toString().replace('frame:', '')),
+      compressFrameSync: () => frame,
+      decompressFrameSync: () => testData,
     };
 
     mockNapiLoad(fakeNapi);
@@ -81,7 +84,6 @@ describe('lz4 module loader', function () {
     expect(lz4Module.encode).to.be.a('function');
     expect(lz4Module.decode).to.be.a('function');
 
-    const testData = Buffer.from('Hello, World!');
     const roundTripped = lz4Module.decode(lz4Module.encode(testData));
     expect(roundTripped.toString()).to.equal('Hello, World!');
     expect(consoleWarnStub.called).to.be.false;
@@ -193,5 +195,82 @@ describe('lz4 frame codec (real lz4-napi)', function () {
       }
       expect(codec!.decode(encoded).equals(payload)).to.be.true;
     }
+  });
+
+  it('decodes every frame, including an empty frame between nonempty frames', () => {
+    const values = [Buffer.from('first'), Buffer.alloc(0), Buffer.from('last')];
+    const input = Buffer.concat(values.map((value) => codec!.encode(value)));
+    expect(codec!.decode(input)).to.deep.equal(Buffer.concat(values));
+    expect(codec!.decodeChunks(input)).to.deep.equal(values);
+  });
+
+  it('rejects every partial frame, including after a complete frame', () => {
+    const frame = codec!.encode(Buffer.from('payload'));
+    for (let length = 0; length < frame.length; length += 1) {
+      expect(() => codec!.decode(frame.subarray(0, length)), `length=${length}`).to.throw(HiveDriverError);
+      if (length > 0) {
+        expect(() => codec!.decode(Buffer.concat([frame, frame.subarray(0, length)]))).to.throw(
+          HiveDriverError,
+          `LZ4 frame 1 at offset ${frame.length}`,
+        );
+      }
+    }
+    expect(() => codec!.decode(Buffer.concat([frame, Buffer.from('trailing bytes')]))).to.throw();
+  });
+
+  it('rejects an uncompressed block with zero length', () => {
+    const frame = codec!.encode(Buffer.from('payload'));
+    const headerSize = 7 + (frame[4] & 0x08 ? 8 : 0) + (frame[4] & 0x01 ? 4 : 0);
+    frame.writeUInt32LE(0x80000000, headerSize);
+    expect(() => codec!.decode(frame)).to.throw(HiveDriverError, 'Invalid zero-length LZ4 block');
+  });
+
+  const fixtures: Array<{
+    hex: string;
+    text: string;
+    repeat: number;
+    linked: boolean;
+    contentChecksum: boolean;
+    blockChecksum: boolean;
+  }> = JSON.parse(fs.readFileSync('tests/unit/utils/fixtures/lz4-frames.json', 'utf8'));
+
+  it('preserves native content-length and checksum errors with frame location', () => {
+    const wrongSize = Buffer.from(fixtures[0].hex, 'hex');
+    wrongSize.writeBigUInt64LE(BigInt(165001), 6);
+    wrongSize[14] = 204; // XXH32 header checksum for the modified content size.
+    expect(() => codec!.decode(wrongSize)).to.throw(HiveDriverError, 'ContentLengthError');
+
+    const frame = Buffer.from(fixtures.find((fixture) => fixture.contentChecksum)!.hex, 'hex');
+    const corrupt = Buffer.from(frame);
+    corrupt[corrupt.length - 1] ^= 1;
+    expect(() => codec!.decode(Buffer.concat([frame, corrupt]))).to.throw(
+      HiveDriverError,
+      `LZ4 frame 1 at offset ${frame.length}: ContentChecksumError`,
+    );
+  });
+
+  fixtures.forEach((fixture, index) => {
+    it(`decodes and validates reference liblz4 fixture ${index}`, () => {
+      const frame = Buffer.from(fixture.hex, 'hex');
+      const expected = Buffer.from(fixture.text.repeat(fixture.repeat));
+      expect(codec!.decode(Buffer.concat([frame, frame]))).to.deep.equal(Buffer.concat([expected, expected]));
+      const blockStart = 7 + (frame[4] & 0x08 ? 8 : 0) + (frame[4] & 0x01 ? 4 : 0);
+      const corruptOffsets = [0, blockStart - 1];
+      if (fixture.contentChecksum) corruptOffsets.push(frame.length - 1);
+      if (fixture.blockChecksum && frame.readUInt32LE(blockStart) !== 0) {
+        corruptOffsets.push(blockStart + 4 + (frame.readUInt32LE(blockStart) & 0x7fffffff));
+      }
+      for (const offset of corruptOffsets) {
+        const corrupt = Buffer.from(frame);
+        corrupt[offset] ^= 1;
+        expect(() => codec!.decode(Buffer.concat([frame, corrupt]))).to.throw(
+          HiveDriverError,
+          `LZ4 frame 1 at offset ${frame.length}`,
+        );
+      }
+      for (let missing = 1; missing <= 8; missing += 1) {
+        expect(() => codec!.decode(frame.subarray(0, -missing))).to.throw(HiveDriverError);
+      }
+    });
   });
 });
