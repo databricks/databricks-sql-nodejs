@@ -1,7 +1,9 @@
+import { getSystemErrorMap } from 'util';
 import HiveDriverError from '../errors/HiveDriverError';
 import AuthenticationError from '../errors/AuthenticationError';
 import OperationStateError, { OperationStateErrorCode } from '../errors/OperationStateError';
 import ParameterError from '../errors/ParameterError';
+import StagingError from '../errors/StagingError';
 
 /**
  * Sentinel prefix the napi binding's `napi_err_from_kernel` puts on
@@ -240,6 +242,72 @@ function boundCauseMessage(text: string): string {
   return text.length > MAX_CAUSE_MESSAGE_LENGTH ? `${text.slice(0, MAX_CAUSE_MESSAGE_LENGTH - 1)}…` : text;
 }
 
+const LOCAL_ERROR_KIND_CODES: Record<string, string> = {
+  NotFound: 'ENOENT',
+  PermissionDenied: 'EACCES',
+  AlreadyExists: 'EEXIST',
+  NotADirectory: 'ENOTDIR',
+  IsADirectory: 'EISDIR',
+};
+
+// libuv's names for the Windows error codes of local file operations
+// (src/win/error.c), which Node's fs errors use on Windows.
+const WINDOWS_ERROR_CODES: Record<number, string> = {
+  1: 'EISDIR', // ERROR_INVALID_FUNCTION
+  2: 'ENOENT', // ERROR_FILE_NOT_FOUND
+  3: 'ENOENT', // ERROR_PATH_NOT_FOUND
+  4: 'EMFILE', // ERROR_TOO_MANY_OPEN_FILES
+  5: 'EPERM', // ERROR_ACCESS_DENIED
+  15: 'ENOENT', // ERROR_INVALID_DRIVE
+  17: 'EXDEV', // ERROR_NOT_SAME_DEVICE
+  19: 'EROFS', // ERROR_WRITE_PROTECT
+  32: 'EBUSY', // ERROR_SHARING_VIOLATION
+  33: 'EBUSY', // ERROR_LOCK_VIOLATION
+  39: 'ENOSPC', // ERROR_HANDLE_DISK_FULL
+  80: 'EEXIST', // ERROR_FILE_EXISTS
+  82: 'ENOSPC', // ERROR_CANNOT_MAKE
+  112: 'ENOSPC', // ERROR_DISK_FULL
+  123: 'ENOENT', // ERROR_INVALID_NAME
+  145: 'ENOTEMPTY', // ERROR_DIR_NOT_EMPTY
+  161: 'ENOENT', // ERROR_BAD_PATHNAME
+  183: 'EEXIST', // ERROR_ALREADY_EXISTS
+  206: 'ENAMETOOLONG', // ERROR_FILENAME_EXCED_RANGE
+  267: 'ENOENT', // ERROR_DIRECTORY
+  1314: 'EPERM', // ERROR_PRIVILEGE_NOT_HELD
+  1921: 'ELOOP', // ERROR_CANT_RESOLVE_FILENAME
+};
+
+/**
+ * The error for a failed Volume transfer, or `undefined` for any other kernel
+ * error. A local file error is shaped like the `fs` error the Thrift backend
+ * raises; any other Volume error is a `StagingError`.
+ */
+function volumeTransferError(envelope: Record<string, unknown>, message: string): Error | undefined {
+  if (typeof envelope.localPath === 'string') {
+    const systemErrors = getSystemErrorMap();
+    // Node's error numbers are the negated errno on Unix. Windows reports a
+    // Windows error code, which libuv's table names; the error kind names any
+    // other.
+    const osError = envelope.localOsError;
+    let fromOs: string | undefined;
+    if (typeof osError === 'number') {
+      fromOs = process.platform === 'win32' ? WINDOWS_ERROR_CODES[osError] : systemErrors.get(-osError)?.[0];
+    }
+    const kind = typeof envelope.localErrorKind === 'string' ? envelope.localErrorKind : '';
+    const code = fromOs ?? LOCAL_ERROR_KIND_CODES[kind] ?? 'EIO';
+    const errno = [...systemErrors].find(([, [name]]) => name === code)?.[0];
+    return Object.assign(new Error(message), { code, errno, path: envelope.localPath });
+  }
+  if (typeof envelope.errorCode === 'string' && envelope.errorCode.startsWith('VOLUME_')) {
+    const error = new StagingError(message);
+    if (typeof envelope.sqlState === 'string') {
+      defineErrorMetadata(error, 'sqlState', envelope.sqlState);
+    }
+    return error;
+  }
+  return undefined;
+}
+
 /**
  * Decode a napi-binding error into the typed JS error class.
  *
@@ -311,7 +379,8 @@ export function decodeNapiKernelError(err: unknown): Error {
   const msg = envelope.message as string;
   const sqlState = typeof envelope.sqlState === 'string' ? envelope.sqlState : undefined;
 
-  const jsErr = mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
+  const jsErr =
+    volumeTransferError(envelope, msg) ?? mapKernelErrorToJsError({ code, message: msg, sqlstate: sqlState });
 
   const meta = buildKernelMetadata(envelope);
   // Skip the namespace attachment entirely when no fields validated
