@@ -39,7 +39,7 @@ const sampleRowSet1LZ4Compressed: TRowSet = {
   rows: [],
   arrowBatches: sampleRowSet1.arrowBatches?.map((item) => ({
     ...item,
-    batch: compressFrameSync(item.batch),
+    batch: Buffer.concat([compressFrameSync(item.batch.subarray(0, 16)), compressFrameSync(item.batch.subarray(16))]),
   })),
 };
 
@@ -95,7 +95,7 @@ describe('ArrowResultHandler', () => {
     expect(await result.hasMore()).to.be.false;
 
     const expectedBatches = sampleRowSet1.arrowBatches?.map(({ batch }) => batch) ?? [];
-    expect(batches).to.deep.eq([sampleArrowSchema, ...expectedBatches]);
+    expect(Buffer.concat(batches)).to.deep.eq(Buffer.concat([sampleArrowSchema, ...expectedBatches]));
   });
 
   it('should not buffer any data', async () => {

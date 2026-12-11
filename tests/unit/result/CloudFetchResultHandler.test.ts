@@ -395,11 +395,12 @@ describe('CloudFetchResultHandler', () => {
       status: { statusCode: TStatusCode.SUCCESS_STATUS },
     });
 
-    const expectedBatch = Buffer.concat([sampleArrowSchema, sampleArrowBatch]);
-
     context.invokeWithRetryStub.callsFake(async () => ({
       request: new Request('localhost'),
-      response: new Response(compressFrameSync(expectedBatch), { status: 200 }),
+      response: new Response(
+        Buffer.concat([compressFrameSync(sampleArrowSchema), compressFrameSync(sampleArrowBatch)]),
+        { status: 200 },
+      ),
     }));
 
     expect(await rowSetProvider.hasMore()).to.be.true;
@@ -410,7 +411,7 @@ describe('CloudFetchResultHandler', () => {
     // it should use retry policy for all requests
     expect((context.connectionProvider.getRetryPolicy as SinonStub).called).to.be.true;
     expect(context.invokeWithRetryStub.called).to.be.true;
-    expect(batches).to.deep.eq([expectedBatch]);
+    expect(batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
   });
 
   it('should handle HTTP errors', async () => {
