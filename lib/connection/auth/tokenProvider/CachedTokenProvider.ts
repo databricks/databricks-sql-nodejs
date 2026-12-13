@@ -5,7 +5,7 @@ import Token from './Token';
  * Default refresh threshold in milliseconds (5 minutes).
  * Tokens will be refreshed when they are within this threshold of expiring.
  */
-const DEFAULT_REFRESH_THRESHOLD_MS = 5 * 60 * 1000;
+export const DEFAULT_REFRESH_THRESHOLD_MS = 5 * 60 * 1000;
 
 /**
  * A token provider that wraps another provider with automatic caching.
