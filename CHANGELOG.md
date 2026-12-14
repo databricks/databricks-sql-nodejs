@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Upgrade `open` (the OAuth browser opener) from 8.4.2 to 11.0.4 to clear CVE-2026-119025 (PowerShell command injection on Windows and WSL). `open` 11 is ESM-only, so the driver loads it only when the default browser opener first runs; `require('@databricks/sql')` keeps working in CommonJS environments without require(esm), such as Jest. Opening the browser for OAuth U2M needs require(esm), which every supported Node.js version enables by default. If the browser cannot be launched, the OAuth callback server now stops before the error is re-thrown.
+
 - Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set.
 
 ## 3.2.0

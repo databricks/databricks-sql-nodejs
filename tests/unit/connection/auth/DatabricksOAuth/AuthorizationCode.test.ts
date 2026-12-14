@@ -199,6 +199,56 @@ describe('AuthorizationCode', () => {
     }
   });
 
+  it('should stop the callback server and re-throw if the auth URL cannot be opened', async () => {
+    const { authCode, openAuthUrl, httpServer } = prepareTestInstances({
+      ports: [8000],
+    });
+
+    const testError = new Error('Test');
+    openAuthUrl.rejects(testError);
+
+    try {
+      await authCode.fetch([]);
+      expect.fail('It should throw an error');
+    } catch (error) {
+      if (error instanceof AssertionError || !(error instanceof Error)) {
+        throw error;
+      }
+      expect(error).to.be.equal(testError);
+      expect(openAuthUrl.callCount).to.be.equal(1);
+      expect(httpServer.listening).to.be.false;
+    }
+  });
+
+  it('should re-throw the open error if the callback server also fails to stop', async () => {
+    const { authCode, openAuthUrl, httpServer } = prepareTestInstances({
+      ports: [8000],
+    });
+
+    const openError = new Error('Open failed');
+    openAuthUrl.rejects(openError);
+    httpServer.closeError = new Error('Close failed');
+
+    const unhandled: Array<unknown> = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await authCode.fetch([]);
+      expect.fail('It should throw an error');
+    } catch (error) {
+      if (error instanceof AssertionError || !(error instanceof Error)) {
+        throw error;
+      }
+      expect(error).to.be.equal(openError);
+    } finally {
+      await new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).to.be.empty;
+  });
+
   it('should throw an error if no code was returned', async () => {
     const { authCode, oauthClient, openAuthUrl, createHttpServer } = prepareTestInstances({
       ports: [8000],
