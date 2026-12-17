@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-17 -->
 
 ## Configuration and authentication
 - L-0001 (3×, #457): Trace option support through DBSQLClient, auth adapters and each transport. Type declarations and class comments do not establish forwarding; shared preparation can precede backend-specific filtering.
@@ -27,18 +27,20 @@
 - L-0022 (1×, #588): Match host/URL normalization across backends for slashes, embedded ports and IPv6; compare edge cases on both before changing either.
 
 ## Native packages and public compatibility
-- L-0023 (4×, #505 #513 #514): New native fields need published binding support. Land router capability/version checks and all platform optionalDependency pins together; source-only KERNEL_REV bumps or accepted TypeScript fields do not ship support.
+- L-0023 (4×, #505 #513 #514): New native fields need published binding support. The release must land router capability/version checks with all platform optionalDependency pins; source-only KERNEL_REV bumps or accepted TypeScript fields do not ship support.
 - L-0024 (2×, #514 #506 #528): Regenerate native index.d.ts from the pinned build and review its contract changes. Mocked JS tests cannot verify ABI behavior or live-server compatibility.
 - L-0025 (1×, #514): Changelog entries for source-only native features must state the required follow-up published package bump and reference the kernel change.
 - L-0026 (3×, #516 #522 #538): Public package-lock resolved URLs must use registry.npmjs.org after internal-mirror installs; integrity hashes remain content-addressed.
 - L-0027 (1×, #523): Check sibling Python/Go driver semantics when changing cross-cutting SQLSTATE, caching or recovery behavior.
 - L-0028 (2×, #543 #535): Keep native regeneration/pin changes and unrelated observable behavior changes focused and document each user-facing change separately.
 - L-0029 (2×, #535 #594): Published-library overrides and lockfiles do not constrain downstream runtime dependencies. Fix declared ranges and test those ranges instead of claiming local overrides protect consumers.
-- L-0030 (1×, #535): Security pins must not downgrade an already patched resolution; verify the advisory applies to the exact package.
+- L-0030 (2×, #674 #535): Security fixes: test that declared and installed versions meet the first fully patched release to patch level, confirming its transitive fix; never downgrade a patched resolution; verify the advisory fits the exact package.
 - L-0031 (1×, #568): Put backend-shared code in neutral utilities. Preserve deep-import compatibility with deprecated re-export shims and smoke tests when moving modules.
+- L-0072 [phase=review] (1×, #672): Kernel pins are bumped at the Node release, not in kernel-feature PRs. If KERNEL_REV points at the kernel change, note unbumped pins once as release-gating and do not block or re-raise.
+- L-0073 (1×, #674): Load ESM-only runtime dependencies with dynamic import() at first use, never top-level, and keep a CJS require('@databricks/sql') compat test guarding it.
 
 ## Errors, logging and telemetry
-- L-0032 (1×, #514): Negative tests must assert the intended error shape or message so unrelated warehouse/auth failures cannot satisfy them.
+- L-0032 (2×, #672 #514): Negative tests must assert the backend-specific error message or code, not just the error class, so unrelated warehouse/auth/storage failures of the same class cannot satisfy them.
 - L-0033 (2×, #523 #592 #587): StatusError structurally implements Error without extending it. Preserve its instance and custom fields; inspect message/sqlState structurally rather than requiring instanceof Error.
 - L-0034 (1×, #553): Synthetic Thrift error results must cover initial, directResults and polled status paths, allocate per-operation schemas, and close only real server handles.
 - L-0035 (1×, #553): Synthetic metadata must copy exact server column names, including KEQ_SEQ quirks. Cite intentionally matched JDBC behavior and document swallowed cases.
@@ -49,6 +51,7 @@
 - L-0040 (1×, #596): Error telemetry may carry class, SQLSTATE and terminal/retryable status only; exclude messages, stacks, URLs and other free-form error text.
 - L-0041 (1×, #608): Decode every napi error, including status/hasMore calls. Any call that may fetch must share fetchChunk's best-effort failure cleanup, with rejecting-fake tests per call site.
 - L-0042 (1×, #619): Detect user close/cancel with dedicated persistent intent flags read before cleanup, not lifecycle.isClosed. Fetch-failure cleanup must still close cancelled operations.
+- L-0071 (1×, #672): Map native OS error numbers to Node fs codes per platform: negated errno via util.getSystemErrorMap() on Unix, libuv's Windows error table on win32, then error kind, then EIO, matching Thrift fs errors.
 
 ## Resources, networking and performance
 - L-0043 (1×, #497): Portable Bash with nounset must guard empty-array expansion on older shells and distinguish unset-only defaults from unset-or-empty defaults.
@@ -68,6 +71,7 @@
 - L-0057 (1×, #595): ProxyAgent needs TLS options at its top level. Verify proxy TLS/mTLS with a real CONNECT proxy and generated test certificate.
 - L-0058 (1×, #577): Merge Arrow result rows with indexed concatChunks copies. Preserve provider batches and track owned leftover slices with offsets.
 - L-0059 (1×, #611): Every auxiliary HTTP request, including OAuth, exchange and CloudFetch, must use the connection provider's getAgent to honor proxy/TLS settings.
+- L-0074 (1×, #674): If a step after starting a local listener (e.g. OAuth callback server) fails, stop the listener before rethrowing and catch/log close errors so the original error surfaces and nothing leaks or hangs.
 
 ## Bot workflow and CI
 - L-0060 (1×, #499): In bot workflows with both schedule and workflow_dispatch triggers, keep numeric input knobs string-typed and parse them downstream.
@@ -78,3 +82,4 @@
 - L-0065 (1×, #566): Build after installs that omit prepare so generated lib/version.ts exists before tests/type checks.
 - L-0066 (1×, #566 #562): Serialize branch-editing bot flows with one per-PR concurrency group and restore dependency-setup lockfile rewrites before agent edits.
 - L-0067 (1×, #621 #620): GitHub Actions expressions allow hyphens in dot-dereferenced names; do not flag or rewrite `${{ inputs.some-name }}` as subtraction.
+- L-0075 (1×, #672): When kernel e2e tests import shared utilities outside tests/e2e/kernel/, add those files to the kernel-e2e.yml changed-files regex so edits still trigger the kernel suite.
