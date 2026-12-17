@@ -1,6 +1,5 @@
 import http, { IncomingMessage, Server, ServerResponse } from 'http';
 import { BaseClient, CallbackParamsType, generators } from 'openid-client';
-import open from 'open';
 import { LogLevel } from '../../../contracts/IDBSQLLogger';
 import { OAuthScopes, scopeDelimiter } from './OAuthScope';
 import IClientContext from '../../../contracts/IClientContext';
@@ -18,6 +17,9 @@ export interface AuthorizationCodeOptions {
 }
 
 async function defaultOpenAuthUrl(authUrl: string): Promise<void> {
+  // `open` is ESM-only. Loading it on first use keeps `require('@databricks/sql')` working for
+  // CommonJS consumers without require(esm), such as Jest.
+  const { default: open } = await import('open');
   await open(authUrl);
 }
 
@@ -74,7 +76,17 @@ export default class AuthorizationCode {
     });
 
     const openAuthUrl = this.options.openAuthUrl ?? defaultOpenAuthUrl;
-    await openAuthUrl(authUrl, defaultOpenAuthUrl);
+    try {
+      await openAuthUrl(authUrl, defaultOpenAuthUrl);
+    } catch (error) {
+      // `open` rejects when it cannot launch a browser. No callback will arrive, so release the port.
+      await server.stop();
+      // Report the opener's failure; a close error here would otherwise be an unhandled rejection.
+      await server.stopped().catch((closeError) => {
+        this.context.getLogger().log(LogLevel.debug, `Failed to stop OAuth callback server: ${closeError}`);
+      });
+      throw error;
+    }
     await server.stopped();
 
     if (!receivedParams || !receivedParams.code) {
