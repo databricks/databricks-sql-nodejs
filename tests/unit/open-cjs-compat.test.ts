@@ -3,8 +3,8 @@ import fs from 'fs';
 import path from 'path';
 import { expect } from 'chai';
 
-// open 7.2.0 through 10.x passes URLs to PowerShell unescaped on Windows and WSL (CVE-2026-119025).
-const FIRST_PATCHED_OPEN_MAJOR = 11;
+// Require open 11.0.4: earlier 11.x releases lack the complete PowerShell quote escaping.
+const MINIMUM_OPEN_VERSION = [11, 0, 4];
 
 function readPackageJson(file: string) {
   return JSON.parse(fs.readFileSync(path.resolve(file), 'utf8'));
@@ -12,13 +12,20 @@ function readPackageJson(file: string) {
 
 describe('open dependency', () => {
   it('declares and installs a patched open release', () => {
-    const declared: string | undefined = readPackageJson('package.json').dependencies?.open;
-    const match = /^[\^~]?(\d+)\.\d+\.\d+$/.exec(declared ?? '');
-    expect(match, `unrecognized open range "${declared}"`).to.not.be.null;
-    expect(Number(match?.[1])).to.be.at.least(FIRST_PATCHED_OPEN_MAJOR);
-
-    const installed: string = readPackageJson('node_modules/open/package.json').version;
-    expect(Number(installed.split('.')[0])).to.be.at.least(FIRST_PATCHED_OPEN_MAJOR);
+    const versions: Record<string, string | undefined> = {
+      declared: readPackageJson('package.json').dependencies?.open,
+      installed: readPackageJson('node_modules/open/package.json').version,
+    };
+    for (const [source, version] of Object.entries(versions)) {
+      const match = /^[\^~]?(\d+)\.(\d+)\.(\d+)$/.exec(version ?? '');
+      expect(match, `unrecognized ${source} open version "${version}"`).to.not.be.null;
+      const parts = match!.slice(1).map(Number);
+      const difference = parts.findIndex((part, index) => part !== MINIMUM_OPEN_VERSION[index]);
+      expect(
+        difference === -1 || parts[difference] > MINIMUM_OPEN_VERSION[difference],
+        `${source} open version "${version}" must be >= ${MINIMUM_OPEN_VERSION.join('.')}`,
+      ).to.be.true;
+    }
   });
 
   // open 11 is ESM-only; requiring the driver must not load it, so CommonJS consumers without require(esm), such as Jest, keep working.
