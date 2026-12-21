@@ -71,9 +71,14 @@ export function makeFakeBinding(): FakeBinding {
     version() {
       return 'fake-binding';
     },
-    async openSession(opts: Parameters<KernelNativeBinding['openSession']>[0]) {
-      calls.push({ method: 'openSession', args: [opts] });
+    // Records every argument, including the U2M token-store callbacks passed after the headers.
+    async openSession(opts: Parameters<KernelNativeBinding['openSession']>[0], ...rest: unknown[]) {
+      calls.push({ method: 'openSession', args: [opts, ...rest] });
       return fakeConnection as unknown as KernelConnection;
+    },
+    // Mirrors a binding built with the U2M token store.
+    supportsU2MTokenStore() {
+      return true;
     },
     Connection: function FakeConnection() {},
     Statement: function FakeStatement() {},

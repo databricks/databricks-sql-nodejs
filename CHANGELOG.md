@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Kernel backend: `persistence` (custom OAuth token store) is supported for U2M. The kernel calls it in place of its disk cache. M2M and Azure service principal still reject it. This needs a kernel native binding that includes the U2M token-store surface; the currently pinned native packages do not, so installs on them fail with a clear error when `persistence` is set. Customer npm installs need a follow-up bump to a published native package.
+  With `persistence` set, the kernel disk cache (`tokenCacheEnabled`) is not used. On Azure hosts that Thrift authenticates with Microsoft Entra (`useDatabricksOAuthInAzure` unset), the kernel ignores `persistence`, logs a warning and keeps tokens in memory. A token refreshed in the background is saved asynchronously, so it can be lost if the process exits right after the last query.
+
 - Upgrade `open` (the OAuth browser opener) from 8.4.2 to 11.0.4 to clear CVE-2026-119025 (PowerShell command injection on Windows and WSL). `open` 11 is ESM-only, so the driver loads it only when the default browser opener first runs; `require('@databricks/sql')` keeps working in CommonJS environments without require(esm), such as Jest. Opening the browser for OAuth U2M needs require(esm), which every supported Node.js version enables by default. If the browser cannot be launched, the OAuth callback server now stops before the error is re-thrown.
 
 - Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set.

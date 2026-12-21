@@ -16,6 +16,8 @@ import IBackend from '../contracts/IBackend';
 import ISessionBackend from '../contracts/ISessionBackend';
 import IClientContext from '../contracts/IClientContext';
 import { ConnectionOptions, OpenSessionRequest } from '../contracts/IDBSQLClient';
+import OAuthPersistence from '../connection/auth/DatabricksOAuth/OAuthPersistence';
+import { usesAzureEntraOAuth } from '../connection/auth/DatabricksOAuth/OAuthManager';
 import { InternalConnectionOptions } from '../contracts/InternalConnectionOptions';
 import { LogLevel } from '../contracts/IDBSQLLogger';
 import IAuthentication from '../connection/contracts/IAuthentication';
@@ -33,6 +35,7 @@ import {
 } from './KernelAuth';
 import { installKernelLogBridge } from './KernelLogging';
 import KernelSessionBackend from './KernelSessionBackend';
+import { assertU2mTokenStoreSupported, KernelTokenStoreCallbacks, toKernelTokenStore } from './KernelTokenStore';
 
 export interface KernelBackendOptions {
   /**
@@ -84,6 +87,9 @@ export default class KernelBackend implements IBackend {
   // The client's provider for `authMode: 'External'` (the same one Thrift uses).
   private authProvider?: IAuthentication;
 
+  // U2M `persistence` as the napi `tokenLoad` / `tokenSave` callbacks. Set only on a U2M connect.
+  private tokenStore?: KernelTokenStoreCallbacks;
+
   // Drops the kernel-log level-change listener on close. No-op until connect()
   // installs the bridge (and a no-op closure if the logger/binding can't
   // retarget at runtime).
@@ -106,6 +112,27 @@ export default class KernelBackend implements IBackend {
       ...buildKernelRetryOptions(this.context.getConfig()),
       ...buildKernelTelemetryOptions(this.context.getConfig(), options, this.context.getLogger()),
     };
+
+    const { persistence, useDatabricksOAuthInAzure } = options as {
+      persistence?: OAuthPersistence | null;
+      useDatabricksOAuthInAzure?: boolean;
+    };
+    if (persistence != null && this.nativeOptions.authMode === 'OAuthU2m') {
+      // Thrift stores Entra tokens for these hosts, while the kernel runs its in-house flow. A
+      // shared host-keyed store would make each side discard the other's tokens, so keep the
+      // kernel's in-memory behaviour instead.
+      if (usesAzureEntraOAuth(options.host, useDatabricksOAuthInAzure)) {
+        this.context
+          .getLogger()
+          .log(
+            LogLevel.warn,
+            '`persistence` is not used with Azure Entra OAuth on the kernel path; tokens are kept in memory.',
+          );
+      } else {
+        assertU2mTokenStoreSupported(this.binding);
+        this.tokenStore = toKernelTokenStore(persistence, options.host);
+      }
+    }
 
     if (this.nativeOptions.authMode === 'External') {
       this.authProvider = this.context.getAuthProvider?.();
@@ -202,6 +229,17 @@ export default class KernelBackend implements IBackend {
         ? async () => toKernelHeaderEntries(await authProvider.authenticate())
         : undefined;
 
+    // Extra `openSession` arguments are sent only when present, so the call stays unchanged
+    // for every other connection.
+    const { tokenStore } = this;
+    const openArgs: Array<unknown> = [];
+    if (headerProvider || tokenStore) {
+      openArgs.push(headerProvider);
+    }
+    if (tokenStore) {
+      openArgs.push(tokenStore.tokenLoad, tokenStore.tokenSave);
+    }
+
     let nativeConnection: KernelConnection;
     try {
       // `KernelNativeConnectionOptions.authMode` is a string-literal union
@@ -211,9 +249,10 @@ export default class KernelBackend implements IBackend {
       // the only divergence is TS's const-enum strictness; cast to the
       // binding's parameter type at this single boundary.
       const nativeOpts = sessionOptions as unknown as Parameters<KernelNativeBinding['openSession']>[0];
-      nativeConnection = (await (headerProvider
-        ? this.binding.openSession(nativeOpts, headerProvider)
-        : this.binding.openSession(nativeOpts))) as KernelConnection;
+      // The committed `native/kernel` typings predate the token-store arguments, so the call is
+      // typed loosely here; `connect()` has already checked the binding supports them.
+      const openSession = this.binding.openSession as unknown as (...args: Array<unknown>) => Promise<KernelConnection>;
+      nativeConnection = await openSession.call(this.binding, nativeOpts, ...openArgs);
     } catch (err) {
       throw decodeNapiKernelError(err);
     }
@@ -230,6 +269,7 @@ export default class KernelBackend implements IBackend {
     // owns its own napi `Connection` lifecycle.
     this.nativeOptions = undefined;
     this.authProvider = undefined;
+    this.tokenStore = undefined;
 
     // Stop retargeting the (process-global) kernel log level from this backend's
     // logger; the kernel sink itself is process-global and is replaced by the

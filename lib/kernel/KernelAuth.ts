@@ -604,9 +604,8 @@ export function buildKernelHttpOptions(options: ConnectionOptions): KernelHttpOp
  * Out of scope on the OAuth paths (rejected with a clear error):
  *   - `persistence` on M2M → M2M tokens are not cached (re-issuing is
  *     cheap; no refresh token).
- *   - `persistence` on U2M → custom token store is a parity gap;
- *     requires kernel-side `AuthConfig::External` plumbing. The kernel's
- *     auto-disk-cache works for the standard flow today.
+ *   - `persistence` on U2M is supported: it becomes the kernel token store
+ *     (see `KernelTokenStore`), replacing the on-disk token cache.
  *
  * Ambiguity:
  *   - PAT path: rejects when OAuth fields (`oauthClientId` /
@@ -1015,7 +1014,7 @@ export function buildKernelConnectionOptions(options: ConnectionOptions): Kernel
       // `persistence` is rejected here for parity with the workspace-OIDC M2M and
       // U2M arms below (and matching the contract docblock's "persistence on M2M
       // → rejected" note). Otherwise a caller's hook would be silently dropped.
-      if (oauth.persistence !== undefined) {
+      if (oauth.persistence != null) {
         throw new HiveDriverError(
           'kernel backend: `persistence` is not supported on Azure service-principal M2M ' +
             '(M2M tokens have no refresh token; the kernel re-issues on expiry).',
@@ -1077,17 +1076,8 @@ export function buildKernelConnectionOptions(options: ConnectionOptions): Kernel
     // secret ⇒ M2M, just like Thrift.)
     if (oauth.oauthClientSecret === undefined) {
       // U2M (browser) — no secret, exactly like Thrift.
-      if (oauth.persistence !== undefined) {
-        throw new HiveDriverError(
-          'kernel backend: `persistence` (custom OAuth token store) is not yet wired through ' +
-            'to the kernel — requires `AuthConfig::External` plumbing. ' +
-            'The kernel offers an optional built-in on-disk token cache at ' +
-            '`~/.config/databricks-sql-kernel/oauth/`, controlled by `tokenCacheEnabled` ' +
-            '(disabled by default); ' +
-            "the JS-supplied hook (matching thrift's `OAuthPersistence` interface) lands " +
-            'when the kernel exposes it.',
-        );
-      }
+      // `persistence` is not part of the napi options: `KernelBackend` hands it to `openSession`
+      // as the token-store callbacks, which replace the kernel's on-disk cache.
       const u2m = {
         ...base,
         authMode: 'OAuthU2m' as const,
@@ -1105,7 +1095,7 @@ export function buildKernelConnectionOptions(options: ConnectionOptions): Kernel
     }
 
     // M2M (client credentials) — a secret is present, exactly like Thrift.
-    if (oauth.persistence !== undefined) {
+    if (oauth.persistence != null) {
       throw new HiveDriverError(
         'kernel backend: `persistence` is not supported on OAuth M2M ' +
           '(M2M tokens have no refresh token; the kernel re-issues on expiry).',

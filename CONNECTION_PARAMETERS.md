@@ -68,7 +68,7 @@ Per-statement `useCloudFetch` overrides remain unsupported on the kernel backend
 | `oauthClientId`                               | `string`                                                     |   ✅   |   ✅   | flow- and cloud-dependent     | In-house OAuth defaults to `databricks-sql-connector`. Thrift Entra-direct defaults to its Azure application id; Kernel Entra-direct M2M requires an explicit id.                                                          |
 | `oauthClientSecret`                           | `string`                                                     |   ✅   |   ✅   | —                             | Presence selects M2M; absence selects U2M on both. Kernel forwards blank values for workspace-OIDC parity, but rejects them in the Azure Entra-direct arm.                                                                 |
 | `azureTenantId` / `useDatabricksOAuthInAzure` | `string` / `boolean`                                         |   ✅   |   ⚠️   | —                             | Kernel ignores both for U2M. On Azure M2M, `useDatabricksOAuthInAzure: false`/omitted selects Entra-direct and `true` selects workspace OIDC; `azureTenantId` applies only to Entra-direct.                                |
-| `persistence`                                 | `OAuthPersistence`                                           |   ✅   |   ❌   | in-memory store / —           | Custom OAuth persistence hook. Kernel rejects it; use `tokenCacheEnabled` for the Kernel U2M cache.                                                                                                                        |
+| `persistence`                                 | `OAuthPersistence`                                           |   ✅   |   ⚠️   | in-memory store / —           | U2M only; M2M and Azure SP reject it. See Main backend gaps.                                                                                                                                                               |
 | `tokenCacheEnabled`                           | `boolean`                                                    |   ❌   |   ✅   | — / `false`                   | Kernel U2M only. Enables its encrypted on-disk refresh-token cache; it has no effect on M2M or other auth types.                                                                                                           |
 | `enableTokenFederation`                       | `boolean`                                                    |   ✅   |   ⚠️   | `false` / —                   | Federation opt-in for `token-provider`, `external-token` and (Thrift) `static-token`. Kernel ignores it for `static-token`, where federation is always enabled.                                                            |
 | `federationClientId`                          | `string`                                                     |   ✅   |   ⚠️   | —                             | Both backends use it when federation is enabled for token-provider, external-token, or static-token auth. For Kernel's `static-token` (always federated), a non-empty value selects SP-wide and omission account-wide WIF. |
@@ -242,9 +242,11 @@ session parameter surface.
 
 ## Main backend gaps
 
-Thrift-only capabilities include custom OAuth persistence, SOCKS4 user IDs,
+Thrift-only capabilities include custom OAuth persistence for M2M and Azure service principals, SOCKS4 user IDs,
 authenticated/driver-buffer telemetry knobs, query timeout, Direct Results
 `maxRows`, and per-statement CloudFetch hints.
+
+With `persistence` on U2M, the kernel does not use its disk cache (`tokenCacheEnabled`). On Azure hosts that Thrift authenticates with Microsoft Entra (`useDatabricksOAuthInAzure` unset), the kernel ignores `persistence`, logs a warning and keeps tokens in memory. A background refresh is saved asynchronously, so a token refreshed just before the process exits may not be saved.
 
 On Kernel, a Volume statement run with `stagingAllowedLocalPath` keeps its
 instruction row readable after the transfer, a storage network or idle-limit

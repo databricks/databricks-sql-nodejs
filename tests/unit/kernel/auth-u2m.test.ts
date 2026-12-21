@@ -13,11 +13,14 @@
 // limitations under the License.
 
 import { expect } from 'chai';
+import sinon from 'sinon';
 import expectNativeConnectionOptions from './_helpers/nativeOptions';
 import KernelBackend from '../../../lib/kernel/KernelBackend';
 import { buildKernelConnectionOptions } from '../../../lib/kernel/KernelAuth';
 import { ConnectionOptions } from '../../../lib/contracts/IDBSQLClient';
 import HiveDriverError from '../../../lib/errors/HiveDriverError';
+import IClientContext from '../../../lib/contracts/IClientContext';
+import OAuthToken from '../../../lib/connection/auth/DatabricksOAuth/OAuthToken';
 import { makeFakeBinding, makeFakeContext } from './_helpers/fakeBinding';
 
 describe('KernelAuth + KernelBackend — OAuth U2M auth flow', () => {
@@ -189,7 +192,7 @@ describe('KernelAuth + KernelBackend — OAuth U2M auth flow', () => {
       expect((native as { tokenCacheEnabled?: boolean }).tokenCacheEnabled).to.equal(true);
     });
 
-    it('rejects a `persistence` hook on U2M citing the AuthConfig::External kernel-plumbing gap', () => {
+    it('accepts a `persistence` hook on U2M without forwarding it in the napi options', () => {
       const opts: ConnectionOptions = {
         host: 'example.cloud.databricks.com',
         path: '/sql/1.0/warehouses/abc',
@@ -200,7 +203,9 @@ describe('KernelAuth + KernelBackend — OAuth U2M auth flow', () => {
         },
       };
 
-      expect(() => buildKernelConnectionOptions(opts)).to.throw(HiveDriverError, /AuthConfig::External.*plumbing/);
+      const native = buildKernelConnectionOptions(opts);
+      expect(native.authMode).to.equal('OAuthU2m');
+      expect(native).not.to.have.property('persistence');
     });
   });
 
@@ -234,6 +239,163 @@ describe('KernelAuth + KernelBackend — OAuth U2M auth flow', () => {
       });
 
       await session.close();
+      await backend.close();
+    });
+
+    it('hands U2M persistence to openSession as the tokenLoad / tokenSave callbacks', async () => {
+      const { binding, calls } = makeFakeBinding();
+      const stored = new OAuthToken('access-1', 'refresh-1', ['sql', 'offline_access']);
+      const persistence = {
+        read: sinon.stub().resolves(stored),
+        persist: sinon.stub().resolves(),
+      };
+      const backend = new KernelBackend({ nativeBinding: binding, context: makeFakeContext() });
+
+      await backend.connect({
+        host: 'example.cloud.databricks.com',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        persistence,
+      });
+      const session = await backend.openSession({});
+
+      // openSession(options, headerProvider, tokenLoad, tokenSave): the header slot stays undefined.
+      expect(calls[0].args).to.have.lengthOf(4);
+      expect(calls[0].args[1]).to.be.undefined;
+      const [, , tokenLoad, tokenSave] = calls[0].args as [
+        unknown,
+        unknown,
+        (key: unknown) => Promise<string | null>,
+        (entry: unknown) => Promise<void>,
+      ];
+      const loaded = await tokenLoad({
+        host: 'https://example.cloud.databricks.com',
+        clientId: 'databricks-sql-connector',
+        scopes: ['sql', 'offline_access'],
+      });
+      expect(JSON.parse(loaded as string)).to.deep.equal({
+        access_token: 'access-1',
+        refresh_token: 'refresh-1',
+        scopes: ['sql', 'offline_access'],
+      });
+      expect(persistence.read.calledWith('example.cloud.databricks.com')).to.be.true;
+
+      await tokenSave({
+        host: 'https://example.cloud.databricks.com',
+        clientId: 'databricks-sql-connector',
+        scopes: ['sql', 'offline_access'],
+        token: JSON.stringify({ access_token: 'access-2', refresh_token: 'refresh-2', scopes: ['sql'] }),
+      });
+      expect(persistence.persist.calledOnce).to.be.true;
+      expect(persistence.persist.firstCall.args[0]).to.equal('example.cloud.databricks.com');
+      expect(persistence.persist.firstCall.args[1].accessToken).to.equal('access-2');
+
+      await session.close();
+      await backend.close();
+    });
+
+    it('does not pass token-store callbacks when no persistence is configured', async () => {
+      const { binding, calls } = makeFakeBinding();
+      const backend = new KernelBackend({ nativeBinding: binding, context: makeFakeContext() });
+
+      await backend.connect({
+        host: 'example.cloud.databricks.com',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+      });
+      const session = await backend.openSession({});
+
+      expect(calls[0].args).to.have.lengthOf(1);
+      await session.close();
+      await backend.close();
+    });
+
+    it('does not pass persistence on an Azure Entra host and warns, keeping tokens in memory', async () => {
+      const { binding, calls } = makeFakeBinding();
+      const logs: Array<string> = [];
+      const context = {
+        ...makeFakeContext(),
+        getLogger: () => ({ log: (_level: unknown, message: string) => logs.push(message) }),
+      } as unknown as IClientContext;
+      const persistence = { read: sinon.stub().resolves(undefined), persist: sinon.stub().resolves() };
+      const backend = new KernelBackend({ nativeBinding: binding, context });
+
+      await backend.connect({
+        host: 'adb-123.azuredatabricks.net',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        persistence,
+      });
+      const session = await backend.openSession({});
+
+      expect(calls[0].args).to.have.lengthOf(1);
+      expect(persistence.read.called).to.be.false;
+      expect(logs.join('\n')).to.match(/`persistence` is not used with Azure Entra OAuth/);
+      await session.close();
+      await backend.close();
+    });
+
+    it('passes persistence on an Azure host when useDatabricksOAuthInAzure is set', async () => {
+      const { binding, calls } = makeFakeBinding();
+      const logs: Array<string> = [];
+      const context = {
+        ...makeFakeContext(),
+        getLogger: () => ({ log: (_level: unknown, message: string) => logs.push(message) }),
+      } as unknown as IClientContext;
+      const persistence = { read: sinon.stub().resolves(undefined), persist: sinon.stub().resolves() };
+      const backend = new KernelBackend({ nativeBinding: binding, context });
+
+      await backend.connect({
+        host: 'adb-123.azuredatabricks.net',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        useDatabricksOAuthInAzure: true,
+        persistence,
+      } as unknown as ConnectionOptions);
+      const session = await backend.openSession({});
+
+      expect(calls[0].args).to.have.lengthOf(4);
+      expect(logs.join('\n')).not.to.match(/Azure Entra/);
+      await session.close();
+      await backend.close();
+    });
+
+    it('treats `persistence: null` as no persistence', async () => {
+      const { binding, calls } = makeFakeBinding();
+      const backend = new KernelBackend({ nativeBinding: binding, context: makeFakeContext() });
+
+      await backend.connect({
+        host: 'example.cloud.databricks.com',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        persistence: null,
+      } as unknown as ConnectionOptions);
+      const session = await backend.openSession({});
+
+      expect(calls[0].args).to.have.lengthOf(1);
+      await session.close();
+      await backend.close();
+    });
+
+    it('fails before opening a session when the loaded binding predates the token store', async () => {
+      const { binding, calls } = makeFakeBinding();
+      delete (binding as { supportsU2MTokenStore?: unknown }).supportsU2MTokenStore;
+      const backend = new KernelBackend({ nativeBinding: binding, context: makeFakeContext() });
+
+      let caught: unknown;
+      try {
+        await backend.connect({
+          host: 'example.cloud.databricks.com',
+          path: '/sql/1.0/warehouses/abc',
+          authType: 'databricks-oauth',
+          persistence: { read: async () => undefined, persist: async () => undefined },
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).to.be.instanceOf(HiveDriverError);
+      expect((caught as Error).message).to.match(/predates it/);
+      expect(calls).to.have.lengthOf(0);
       await backend.close();
     });
   });

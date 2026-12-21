@@ -2,20 +2,10 @@ import { HeadersInit } from 'node-fetch';
 import IAuthentication from '../../contracts/IAuthentication';
 import OAuthPersistence, { OAuthPersistenceCache } from './OAuthPersistence';
 import OAuthManager, { OAuthManagerOptions, OAuthFlow } from './OAuthManager';
-import { OAuthScopes, normalizeOAuthScopes } from './OAuthScope';
+import { OAuthScopes, normalizeOAuthScopes, scopesMatch } from './OAuthScope';
 import IClientContext from '../../../contracts/IClientContext';
 
 export { OAuthFlow };
-
-// Order-insensitive comparison; unknown (unrecorded) scopes on either side count as a match.
-function scopesMatch(tokenScopes?: OAuthScopes, expectedScopes?: OAuthScopes): boolean {
-  if (!tokenScopes || !expectedScopes) {
-    return true;
-  }
-  const expected = new Set(expectedScopes);
-  const actual = new Set(tokenScopes);
-  return actual.size === expected.size && [...actual].every((scope) => expected.has(scope));
-}
 
 export interface DatabricksOAuthOptions extends OAuthManagerOptions {
   scopes?: OAuthScopes;
