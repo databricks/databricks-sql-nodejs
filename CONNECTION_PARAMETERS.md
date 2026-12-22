@@ -246,7 +246,7 @@ Thrift-only capabilities include custom OAuth persistence for M2M and Azure serv
 authenticated/driver-buffer telemetry knobs, query timeout, Direct Results
 `maxRows`, and per-statement CloudFetch hints.
 
-With `persistence` on U2M, the kernel does not use its disk cache (`tokenCacheEnabled`). On Azure hosts that Thrift authenticates with Microsoft Entra (`useDatabricksOAuthInAzure` unset), the kernel ignores `persistence`, logs a warning and keeps tokens in memory. A background refresh is saved asynchronously, so a token refreshed just before the process exits may not be saved.
+With `persistence` on U2M, the kernel does not use its disk cache (`tokenCacheEnabled`). On Azure hosts that Thrift authenticates with Microsoft Entra (`useDatabricksOAuthInAzure` unset), the kernel ignores `persistence` and logs a warning; tokens are then cached as without `persistence` (in memory, or on disk with `tokenCacheEnabled`). A background refresh is saved asynchronously, so a token refreshed just before the process exits may not be saved.
 
 On Kernel, a Volume statement run with `stagingAllowedLocalPath` keeps its
 instruction row readable after the transfer, a storage network or idle-limit

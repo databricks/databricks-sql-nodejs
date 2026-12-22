@@ -119,15 +119,12 @@ export default class KernelBackend implements IBackend {
     };
     if (persistence != null && this.nativeOptions.authMode === 'OAuthU2m') {
       // Thrift stores Entra tokens for these hosts, while the kernel runs its in-house flow. A
-      // shared host-keyed store would make each side discard the other's tokens, so keep the
-      // kernel's in-memory behaviour instead.
+      // shared host-keyed store would make each side discard the other's tokens, so the kernel
+      // caches as it would without `persistence` (in memory, or on disk with `tokenCacheEnabled`).
       if (usesAzureEntraOAuth(options.host, useDatabricksOAuthInAzure)) {
         this.context
           .getLogger()
-          .log(
-            LogLevel.warn,
-            '`persistence` is not used with Azure Entra OAuth on the kernel path; tokens are kept in memory.',
-          );
+          .log(LogLevel.warn, '`persistence` is not used with Azure Entra OAuth on the kernel path.');
       } else {
         assertU2mTokenStoreSupported(this.binding);
         this.tokenStore = toKernelTokenStore(persistence, options.host);

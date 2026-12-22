@@ -310,7 +310,7 @@ describe('KernelAuth + KernelBackend — OAuth U2M auth flow', () => {
       await backend.close();
     });
 
-    it('does not pass persistence on an Azure Entra host and warns, keeping tokens in memory', async () => {
+    it('does not pass persistence on an Azure Entra host and warns', async () => {
       const { binding, calls } = makeFakeBinding();
       const logs: Array<string> = [];
       const context = {
