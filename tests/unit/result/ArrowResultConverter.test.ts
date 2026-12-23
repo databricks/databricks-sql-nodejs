@@ -247,6 +247,54 @@ describe('ArrowResultConverter', () => {
     expect(await result.hasMore()).to.be.false;
   });
 
+  // Fails if the async reader branch miscounts rows or end of data. Small chunks split Arrow messages at odd offsets.
+  it('should read streamed batches with the same row counts and order as buffered ones', async () => {
+    async function* streamChunks(buffer: Buffer) {
+      for (let offset = 0; offset < buffer.length; offset += 7) {
+        yield buffer.subarray(offset, offset + 7);
+      }
+    }
+    const rowSetProvider = new ResultsProviderStub<ArrowBatch>(
+      [
+        // Two record batches of 5 rows, but only 8 rows declared
+        {
+          batches: [],
+          rowCount: 8,
+          stream: streamChunks(createSampleArrowBatch(createSampleRecordBatch(10, 5), createSampleRecordBatch(20, 5))),
+        },
+        { batches: [createSampleArrowBatch(createSampleRecordBatch(30, 5))], rowCount: 2 },
+        // Declares more rows than it holds, so the reader reads past the trailing empty record batch to the end
+        {
+          batches: [],
+          rowCount: 4,
+          stream: streamChunks(
+            createSampleArrowBatch(createSampleRecordBatch(40, 3), createSampleRecordBatch(50, 1).slice(0, 0)),
+          ),
+        },
+      ],
+      emptyItem,
+    );
+    const result = new ArrowResultConverter(new ClientContextStub(), rowSetProvider, {
+      schema: createSampleThriftSchema('id'),
+    });
+
+    expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([
+      { id: 10 },
+      { id: 11 },
+      { id: 12 },
+      { id: 13 },
+      { id: 14 },
+    ]);
+    expect(await result.hasMore()).to.be.true;
+    expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([{ id: 20 }, { id: 21 }, { id: 22 }]);
+    expect(await result.hasMore()).to.be.true;
+    expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([{ id: 30 }, { id: 31 }]);
+    expect(await result.hasMore()).to.be.true;
+    expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([{ id: 40 }, { id: 41 }, { id: 42 }]);
+    expect(await result.hasMore()).to.be.false;
+    expect(await result.fetchNext({ limit: 10000 })).to.deep.equal([]);
+  });
+
   function bigintThriftSchema(columnName: string): TTableSchema {
     return {
       columns: [

@@ -1,4 +1,5 @@
 import fetch, { RequestInfo, RequestInit, Request, Response } from 'node-fetch';
+import { once } from 'events';
 import { Readable } from 'stream';
 import { TGetResultSetMetadataResp, TRowSet, TSparkArrowResultLink } from '../../thrift/TCLIService_types';
 import HiveDriverError from '../errors/HiveDriverError';
@@ -20,6 +21,105 @@ type SettledDownload = { ok: true; batch: ArrowBatch } | { ok: false; error: unk
 
 // Largest delay `setTimeout` accepts; longer values fire immediately, so they are clamped.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+/**
+ * An uncompressed result file, passed to the Arrow reader while it downloads. The body is read eagerly into a chunk
+ * queue, so a slow reader never stalls the socket and no whole-file buffer is built; chunks are released as they are
+ * read. A retried attempt GETs the whole file again and drops the bytes earlier attempts delivered, so the reader sees
+ * one continuous stream. A download failure is held and thrown when the reader reaches it; abandoning the iteration
+ * (`return()`) aborts the download.
+ */
+class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
+  // Aborted when the stream is abandoned, and by the download deadline
+  public readonly controller = new AbortController();
+
+  // Resolves with `true` once a response body starts streaming
+  public readonly opened: Promise<boolean>;
+
+  public receivedBytes = 0;
+
+  private markOpened!: (value: boolean) => void;
+
+  private chunks: Array<Buffer> = [];
+
+  private done = false;
+
+  private failure?: { error: unknown };
+
+  private wakeReader?: () => void;
+
+  constructor() {
+    this.opened = new Promise((resolve) => {
+      this.markOpened = resolve;
+    });
+  }
+
+  // Queues one attempt's body, skipping the bytes already received; settles when the body ends or fails.
+  public async read(body: Readable): Promise<void> {
+    this.markOpened(true);
+    let skipBytes = this.receivedBytes;
+    const onData = (chunk: Buffer) => {
+      const data = chunk.subarray(Math.min(skipBytes, chunk.length));
+      skipBytes -= chunk.length - data.length;
+      if (data.length > 0 && !this.done) {
+        this.receivedBytes += data.length;
+        this.chunks.push(data);
+        this.wake();
+      }
+    };
+    body.on('data', onData);
+    try {
+      await once(body, 'end');
+    } finally {
+      // As in `readBody`, remove the readers once the body settles, so a pooled TLS socket does not retain the stream.
+      // `once` removes its own listeners.
+      body.removeListener('data', onData);
+    }
+  }
+
+  public finish(failure?: { error: unknown }) {
+    if (!this.done) {
+      this.done = true;
+      this.failure = failure;
+      this.wake();
+    }
+  }
+
+  public async next(): Promise<IteratorResult<Uint8Array>> {
+    while (this.chunks.length === 0 && !this.done) {
+      // eslint-disable-next-line no-await-in-loop
+      await new Promise<void>((resolve) => {
+        this.wakeReader = resolve;
+      });
+    }
+    const chunk = this.chunks.shift();
+    if (chunk) {
+      return { done: false, value: chunk };
+    }
+    if (this.failure) {
+      throw this.failure.error;
+    }
+    return { done: true, value: undefined };
+  }
+
+  public async return(): Promise<IteratorResult<Uint8Array>> {
+    if (!this.done) {
+      this.chunks = [];
+      this.finish();
+      this.controller.abort(new Error('CloudFetch result stream was abandoned'));
+    }
+    return { done: true, value: undefined };
+  }
+
+  public [Symbol.asyncIterator]() {
+    return this;
+  }
+
+  private wake() {
+    this.wakeReader?.();
+    this.wakeReader = undefined;
+  }
+}
 
 export default class CloudFetchResultHandler implements IResultsProvider<ArrowBatch> {
   private readonly context: IClientContext;
@@ -129,25 +229,37 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     }
 
     const startTime = Date.now();
-    const { response, body } = await this.fetch(link.fileLink, { headers: link.httpHeaders });
-    if (!response.ok) {
-      throw new Error(`CloudFetch HTTP error ${response.status} ${response.statusText}`);
+    // LZ4 frames are decoded from the whole file, so only uncompressed results are streamed
+    const stream = this.isLZ4Compressed ? undefined : new CloudFetchBodyStream();
+    const download = this.fetch(link.fileLink, { headers: link.httpHeaders }, stream).then(({ response, body }) => {
+      if (!response.ok) {
+        throw new Error(`CloudFetch HTTP error ${response.status} ${response.statusText}`);
+      }
+      // `body` is set unless the response was streamed
+      const fileSizeBytes = body ? body.byteLength : stream!.receivedBytes;
+      const downloadTimeMs = Date.now() - startTime;
+
+      this.logDownloadMetrics(link.fileLink, fileSizeBytes, downloadTimeMs);
+
+      // Emit cloudfetch.chunk telemetry event
+      this.emitCloudFetchChunk(this.chunkIndex, downloadTimeMs, fileSizeBytes);
+      this.chunkIndex += 1;
+      return body;
+    });
+    const rowCount = link.rowCount.toNumber(true);
+
+    // A streamed body is returned once its headers arrive; the rest of the download then settles the stream
+    if (stream && (await Promise.race([stream.opened, download.then(() => false)]))) {
+      download.then(
+        () => stream.finish(),
+        (error) => stream.finish({ error }),
+      );
+      return { batches: [], rowCount, stream };
     }
-    // `body` is always set when `response.ok` is true — `fetch` reads it inside
-    // the retried block on success.
-    const result = body!;
-    const downloadTimeMs = Date.now() - startTime;
 
-    this.logDownloadMetrics(link.fileLink, result.byteLength, downloadTimeMs);
-
-    // Emit cloudfetch.chunk telemetry event
-    this.emitCloudFetchChunk(this.chunkIndex, downloadTimeMs, result.byteLength);
-    this.chunkIndex += 1;
-
-    return {
-      batches: [result],
-      rowCount: link.rowCount.toNumber(true),
-    };
+    // `body` is always set when `response.ok` is true and the body was not streamed — `fetch` reads it inside the
+    // retried block on success.
+    return { batches: [(await download)!], rowCount };
   }
 
   private async readBody(response: Response): Promise<Buffer> {
@@ -176,7 +288,11 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     }
   }
 
-  private async fetch(url: RequestInfo, init?: RequestInit): Promise<{ response: Response; body?: Buffer }> {
+  private async fetch(
+    url: RequestInfo,
+    init?: RequestInit,
+    stream?: CloudFetchBodyStream,
+  ): Promise<{ response: Response; body?: Buffer }> {
     const connectionProvider = await this.context.getConnectionProvider();
     let requestUrl = url;
     if (typeof requestUrl !== 'string') {
@@ -193,9 +309,9 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     // request and any pending backoff sleep when it expires (#520). Non-positive values keep
     // the deadline off.
     const deadlineMs = retriesTimeout > 0 ? Math.min(retriesTimeout, MAX_TIMER_DELAY_MS) : undefined;
-    // Aborted only once, by the deadline, so a single controller serves every attempt and backoff.
-    const controller = deadlineMs === undefined ? undefined : new AbortController();
-    let timeoutError: RetryError | undefined;
+    // Aborted by the deadline, or when a streamed body is abandoned, so a single controller serves every attempt and
+    // backoff.
+    const controller = stream?.controller ?? (deadlineMs === undefined ? undefined : new AbortController());
     let lastFailure: unknown;
     let timer: NodeJS.Timeout | undefined;
 
@@ -203,15 +319,17 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     // GETs against pre-signed cloud-storage URLs that frequently surface
     // `socket hang up` / "Premature close" once the stream is mid-transfer.
     // Pulling `buffer()` in here lets the retry policy treat those
-    // body-stream failures the same as connect-time failures.
+    // body-stream failures the same as connect-time failures. A streamed body
+    // is read here too, so the retries and the deadline cover all of it.
     let downloaded: Buffer | undefined;
+    let streamed = false;
     let result: { request: Request; response: Response };
     try {
       const download = retryPolicy.invokeWithRetry(async () => {
-        // The timeout error is not retryable, so this also ends the retry loop when the
-        // deadline expired during a backoff sleep or aborted the attempt.
-        if (timeoutError) {
-          throw timeoutError;
+        // The abort reason (the timeout error, or the abandoned stream's error) is not retryable,
+        // so this also ends the retry loop when the download was aborted during a backoff sleep or an attempt.
+        if (controller?.signal.aborted) {
+          throw controller.signal.reason;
         }
         downloaded = undefined;
         const request = new Request(url, {
@@ -221,14 +339,19 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
         try {
           const response = await fetch(request);
           if (response.ok) {
-            downloaded = await this.readBody(response);
+            if (stream && response.body instanceof Readable) {
+              streamed = true;
+              await stream.read(response.body);
+            } else {
+              downloaded = await this.readBody(response);
+            }
           } else {
             lastFailure = { request, response };
           }
           return { request, response };
         } catch (error) {
-          if (timeoutError) {
-            throw timeoutError;
+          if (controller?.signal.aborted) {
+            throw controller.signal.reason;
           }
           lastFailure = error;
           throw error;
@@ -240,7 +363,7 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
       } else {
         const deadline = new Promise<never>((_, reject) => {
           timer = setTimeout(() => {
-            timeoutError = new RetryError(RetryErrorCode.TimeoutExceeded, lastFailure);
+            const timeoutError = new RetryError(RetryErrorCode.TimeoutExceeded, lastFailure);
             // Aborts the in-flight request, and rejects a pending backoff sleep with `timeoutError`
             controller?.abort(timeoutError);
             reject(timeoutError);
@@ -258,7 +381,7 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     // that hand back a pre-baked Response without invoking the operation
     // callback). In production the body is always read inside the retried
     // block above, so this path is a no-op.
-    if (downloaded === undefined && result.response.ok) {
+    if (downloaded === undefined && !streamed && result.response.ok) {
       downloaded = await this.readBody(result.response);
     }
     return { response: result.response, body: downloaded };

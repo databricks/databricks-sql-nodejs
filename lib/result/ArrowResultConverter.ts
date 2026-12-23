@@ -237,7 +237,7 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
 
   private readonly rowMode: RowMode;
 
-  private recordBatchReader?: IterableIterator<RecordBatch<TypeMap>>;
+  private recordBatchReader?: Iterator<RecordBatch<TypeMap>> | AsyncIterator<RecordBatch<TypeMap>>;
 
   // Remaining rows in current Arrow batch (not the record batch!)
   private remainingRows: number = 0;
@@ -348,7 +348,11 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         }
 
         const arrowBatch = await this.source.fetchNext(options); // eslint-disable-line no-await-in-loop
-        if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
+        if (arrowBatch.stream && arrowBatch.rowCount > 0) {
+          // Record batches are read as their bytes arrive
+          this.recordBatchReader = await RecordBatchReader.from<TypeMap>(arrowBatch.stream); // eslint-disable-line no-await-in-loop
+          this.remainingRows = arrowBatch.rowCount;
+        } else if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
           const reader = RecordBatchReader.from<TypeMap>(arrowBatch.batches);
           this.recordBatchReader = reader[Symbol.iterator]();
           this.remainingRows = arrowBatch.rowCount;
@@ -359,7 +363,7 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // in this case we fall back to a "done" state, and the `while` loop will do one more iteration attempting
       // to create a new reader. Eventually it will either succeed or reach end of source. This scenario also
       // handles readers which are already empty
-      const item = this.recordBatchReader?.next() ?? { done: true, value: undefined };
+      const item = (await this.recordBatchReader?.next()) ?? { done: true, value: undefined }; // eslint-disable-line no-await-in-loop
       if (item.done || item.value === undefined) {
         this.recordBatchReader = undefined;
       } else {

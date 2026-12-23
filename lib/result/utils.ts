@@ -24,6 +24,8 @@ import { LogLevel } from '../contracts/IDBSQLLogger';
 export interface ArrowBatch {
   batches: Array<Buffer>;
   rowCount: number;
+  // Arrow IPC bytes that are still arriving; when set, they are read instead of `batches`
+  stream?: AsyncIterable<Uint8Array>;
 }
 
 export function getSchemaColumns(schema?: TTableSchema): Array<TColumnDesc> {
