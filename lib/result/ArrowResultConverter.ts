@@ -250,8 +250,12 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
   // Options of the last `fetchNext` call, used by `hasMore` to read ahead
   private fetchOptions?: ResultsProviderFetchNextOptions;
 
-  // Error of a read-ahead done by `hasMore`, thrown by the next `fetchNext`
+  // Error of a read-ahead, thrown by the next `fetchNext`
   private prefetchFailure?: { error: unknown };
+
+  // The read-ahead in progress, resolving to whether it read a record batch. Overlapping `hasMore` and
+  // `fetchNext` calls share it, so they never read the source at the same time
+  private readingAhead?: Promise<boolean>;
 
   // Only the column `schema` is consumed here. Typed as the minimal shape
   // (not the full Thrift `TGetResultSetMetadataResp`) so both the Thrift
@@ -285,12 +289,12 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
     }
     // It's not possible to know if iterator has more items until trying to get the next item.
     // So once `fetchNext` was called, read one batch ahead here and keep it for the next
-    // `fetchNext`. A failure is kept for that call too, so it throws there rather than here
-    if (this.fetchOptions && !this.prefetchFailure) {
-      try {
-        await this.prefetch(this.fetchOptions);
-      } catch (error) {
-        this.prefetchFailure = { error };
+    // `fetchNext`. A failure is kept for that call too, so it throws there rather than here.
+    // An overlapping `fetchNext` may take the batch of a shared read-ahead, so read the next one then
+    while (this.fetchOptions && !this.prefetchedRecordBatch && !this.prefetchFailure) {
+      // eslint-disable-next-line no-await-in-loop
+      if (!(await this.readAhead(this.fetchOptions))) {
+        break;
       }
     }
     if (this.prefetchedRecordBatch || this.prefetchFailure) {
@@ -305,15 +309,14 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
     }
 
     this.fetchOptions = options;
+    // Use the batch read ahead by `hasMore`, or read one now. The batch after it is only read
+    // by the next call (or `hasMore`), so returning these rows never waits for more data
+    await this.readAhead(options);
     if (this.prefetchFailure) {
       const { error } = this.prefetchFailure;
       this.prefetchFailure = undefined;
       throw error;
     }
-
-    // Use the batch read ahead by `hasMore`, or read one now. The batch after it is only read
-    // by the next call (or `hasMore`), so returning these rows never waits for more data
-    await this.prefetch(options);
 
     if (this.prefetchedRecordBatch) {
       // Consume a record batch fetched during previous call to `fetchNext`
@@ -341,6 +344,24 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
     }
 
     return [];
+  }
+
+  // Reads one record batch ahead, unless one or a failure is kept, and keeps a failure for the next `fetchNext`.
+  // A call while a read-ahead is in progress waits for that one instead of starting another. Resolves to
+  // whether the read-ahead it waited for read a record batch
+  private readAhead(options: ResultsProviderFetchNextOptions): Promise<boolean> {
+    if (!this.readingAhead && !this.prefetchedRecordBatch && !this.prefetchFailure) {
+      this.readingAhead = this.prefetch(options)
+        .then(() => Boolean(this.prefetchedRecordBatch))
+        .catch((error) => {
+          this.prefetchFailure = { error };
+          return false;
+        })
+        .finally(() => {
+          this.readingAhead = undefined;
+        });
+    }
+    return this.readingAhead ?? Promise.resolve(false);
   }
 
   // This method tries to read one more record batch and store it in `prefetchedRecordBatch` field.

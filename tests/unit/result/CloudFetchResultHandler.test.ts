@@ -1185,6 +1185,20 @@ describe('CloudFetchResultHandler', () => {
       expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({ batches: [stream], rowCount: 3 });
     });
 
+    it('settles overlapping hasMore and fetchNext calls waiting on the same file', async () => {
+      const [schema, messageA, messageB, end] = encodeMessages([batchA, batchB]);
+      const body = new PassThrough();
+      const { converter } = createPipeline(createRowSet(7), [body]);
+
+      body.write(Buffer.concat([schema, messageA]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+      const pending = Promise.all([converter.hasMore(), converter.hasMore(), converter.fetchNext({ limit: 10000 })]);
+      body.end(Buffer.concat([messageB, end]));
+
+      expect(await pending).to.deep.eq([true, true, idRows(4, 3)]);
+      expect(await converter.hasMore()).to.be.false;
+    });
+
     it('requests results once per file and downloads the next file once the current one is read', async () => {
       const [schema, messageA, messageB, messageC, end] = encodeMessages([batchA, batchB, batchC]);
       const first = new PassThrough();

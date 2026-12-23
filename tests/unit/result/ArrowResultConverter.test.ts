@@ -295,6 +295,25 @@ describe('ArrowResultConverter', () => {
       expect(await result.hasMore()).to.be.false;
     });
 
+    it('reads the next batch for a hasMore overlapping a fetchNext that takes the one read ahead', async () => {
+      const source = createSource([
+        async () => ({
+          batches: [createSampleArrowBatch(createSampleRecordBatch(10, 5), createSampleRecordBatch(20, 5))],
+          rowCount: 10,
+        }),
+      ]);
+      const result = new ArrowResultConverter(new ClientContextStub(), source, {
+        schema: createSampleThriftSchema('id'),
+      });
+
+      expect(await Promise.all([result.fetchNext({ limit: 10000 }), result.hasMore()])).to.deep.equal([
+        idRows(10, 5),
+        true,
+      ]);
+      expect(await result.fetchNext({ limit: 10000 })).to.deep.equal(idRows(20, 5));
+      expect(await result.hasMore()).to.be.false;
+    });
+
     it('throws an error of reading ahead from the next fetchNext', async () => {
       const error = new Error('download failed');
       const source = createSource([
