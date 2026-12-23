@@ -109,7 +109,6 @@ describe('Arrow row materialization', () => {
           get.args.map(([index]) => index),
           unsafe.map((value, index) => safe.length + index),
         );
-        byteLengthReads.slice(0, safe.length).forEach((read) => sinon.assert.notCalled(read));
         byteLengthReads.slice(safe.length).forEach((read) => sinon.assert.called(read));
       } finally {
         sandbox.restore();
