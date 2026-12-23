@@ -21,9 +21,6 @@ type SettledDownload = { ok: true; batch: ArrowBatch } | { ok: false; error: unk
 // Largest delay `setTimeout` accepts; longer values fire immediately, so they are clamped.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
-// Thrown by reads of a result whose operation was closed or cancelled
-const ABANDONED_MESSAGE = 'CloudFetch result stream was abandoned';
-
 // Wraps a response body error the way `response.buffer()` does, so the retry policy treats it as a network error.
 // Unlike node-fetch, the message leaves out the request URL, which is presigned.
 function toBodyError(error: unknown): unknown {
@@ -37,8 +34,9 @@ function toBodyError(error: unknown): unknown {
  * An uncompressed result file, passed to the Arrow reader while it downloads. The body is read eagerly into a chunk
  * queue, so a slow reader never stalls the socket and no whole-file buffer is built; chunks are released as they are
  * read. A retried attempt GETs the whole file again and drops the bytes earlier attempts delivered, so the reader sees
- * one continuous stream. A download failure is held and thrown when the reader reaches it. `return()`, called when the
- * operation is closed or cancelled, aborts the download; a later read fails instead of seeing a truncated file.
+ * one continuous stream. A download failure is held and thrown when the reader reaches it. `abandon()`, called when the
+ * operation is closed or cancelled, aborts the download; a later read fails with the operation's state error instead
+ * of seeing a truncated file.
  */
 class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
   // Aborted when the stream is abandoned, and by the download deadline
@@ -132,14 +130,12 @@ class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
     return { done: true, value: undefined };
   }
 
-  public async return(): Promise<IteratorResult<Uint8Array>> {
+  public abandon(error: Error) {
     if (!this.done) {
-      const error = new Error(ABANDONED_MESSAGE);
       this.chunks = [];
       this.finish({ error });
       this.controller.abort(error);
     }
-    return { done: true, value: undefined };
   }
 
   public [Symbol.asyncIterator]() {
@@ -168,7 +164,8 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   // Streamed result files that are still downloading
   private readonly streams = new Set<CloudFetchBodyStream>();
 
-  private closed = false;
+  // Set when the operation is closed or cancelled; reads then fail with it
+  private closeError?: Error;
 
   private chunkIndex: number = 0;
 
@@ -196,13 +193,13 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
-    if (this.closed) {
-      throw new Error(ABANDONED_MESSAGE);
+    if (this.closeError) {
+      throw this.closeError;
     }
     const data = await this.source.fetchNext(options);
     // No download starts once closed, also for a fetch that was waiting for its links when the operation closed
-    if (this.closed) {
-      throw new Error(ABANDONED_MESSAGE);
+    if (this.closeError) {
+      throw this.closeError;
     }
 
     data?.resultLinks?.forEach((link) => {
@@ -245,12 +242,12 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     return batch;
   }
 
-  // When the operation is closed or cancelled, aborts the streamed result files that are still downloading and starts
-  // no more downloads
-  public async close() {
-    this.closed = true;
+  // When the operation is closed or cancelled, aborts the streamed result files that are still downloading, starts no
+  // more downloads, and fails reads with `error` (the operation's state error)
+  public close(error: Error) {
+    this.closeError = error;
     this.pendingLinks = [];
-    await Promise.all([...this.streams].map((stream) => stream.return()));
+    this.streams.forEach((stream) => stream.abandon(error));
   }
 
   private logDownloadMetrics(url: string, fileSizeBytes: number, downloadTimeMs: number): void {

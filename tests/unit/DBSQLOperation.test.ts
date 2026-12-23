@@ -295,6 +295,8 @@ describe('DBSQLOperation', () => {
         expect(operation['cancelled']).to.be.false;
         expect(operation['closed']).to.be.false;
       }
+      // The results can still be read
+      expect(await operation.fetchChunk({ disableBuffering: true })).to.have.lengthOf(3);
     });
 
     it('should reject all methods once cancelled', async () => {
@@ -410,6 +412,8 @@ describe('DBSQLOperation', () => {
         expect(operation['cancelled']).to.be.false;
         expect(operation['closed']).to.be.false;
       }
+      // The operation had not finished, so it is still open, and its results can be read once it finishes
+      expect(await operation.fetchChunk({ disableBuffering: true })).to.have.lengthOf(3);
     });
 
     it('should reject all methods once closed', async () => {

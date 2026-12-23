@@ -20,6 +20,8 @@ import ArrowResultConverter from '../../../lib/result/ArrowResultConverter';
 import IResultsProvider from '../../../lib/result/IResultsProvider';
 import ResultsProviderStub from '../.stubs/ResultsProviderStub';
 import ThriftOperationBackend from '../../../lib/thrift-backend/ThriftOperationBackend';
+import DBSQLOperation from '../../../lib/DBSQLOperation';
+import OperationStateError, { OperationStateErrorCode } from '../../../lib/errors/OperationStateError';
 import {
   TOperationType,
   TRowSet,
@@ -1046,11 +1048,11 @@ describe('CloudFetchResultHandler', () => {
       );
     }
 
-    // The Thrift operation that builds and owns the handler, from the direct results of a finished statement
+    // The operation, on the Thrift backend that builds and owns the handler, from the direct results of a statement
     function createOperation(...args: Parameters<typeof createDownload>) {
       const { context, rowSet } = createDownload(...args);
       const status = { statusCode: TStatusCode.SUCCESS_STATUS };
-      return new ThriftOperationBackend({
+      const backend = new ThriftOperationBackend({
         handle: {
           operationId: { guid: Buffer.alloc(16), secret: Buffer.alloc(16) },
           operationType: TOperationType.EXECUTE_STATEMENT,
@@ -1067,6 +1069,7 @@ describe('CloudFetchResultHandler', () => {
         },
         context,
       });
+      return { context, operation: new DBSQLOperation({ backend, context }) };
     }
 
     function createConverter(handler: CloudFetchResultHandler) {
@@ -1092,7 +1095,8 @@ describe('CloudFetchResultHandler', () => {
       return { ...outcome, elapsedMs: Date.now() - startedAt };
     }
 
-    // Fails if a body is buffered whole again: the first rows must arrive while the server holds back the rest.
+    // Fails if a body is buffered whole again: the first rows must arrive while the server holds back the rest. Also
+    // fails if the body's listeners outlive its end: the Arrow reader never calls `return()` on the byte iterator.
     it('should return the first rows of a streamed body before the rest of it arrives', async () => {
       const { body, batchEnds } = createArrowStream(4, 3);
       // Schema and record batches 0-1, plus the start of batch 2: the Arrow reader waits for more data when a
@@ -1105,18 +1109,26 @@ describe('CloudFetchResultHandler', () => {
         sendRest = () => res.end(body.subarray(firstPartBytes));
       });
       const converter = createConverter(createHandler(url, { retriesTimeout: 5000 }, { rowCount: 12 }));
+      const responseBody = sinon.spy(Response.prototype, 'body', ['get']);
 
-      let firstRows: Array<any> | undefined;
       try {
-        const { value, error } = await fetchWithin(converter, 1500);
-        expect(error).to.be.undefined;
-        firstRows = value;
-      } finally {
-        sendRest?.();
-      }
+        let firstRows: Array<any> | undefined;
+        try {
+          const { value, error } = await fetchWithin(converter, 1500);
+          expect(error).to.be.undefined;
+          firstRows = value;
+        } finally {
+          sendRest?.();
+        }
 
-      expect(firstRows).to.deep.eq(idRows(3));
-      expect([...firstRows!, ...(await fetchAllRows(converter))]).to.deep.eq(idRows(12));
+        expect(firstRows).to.deep.eq(idRows(3));
+        expect([...firstRows!, ...(await fetchAllRows(converter))]).to.deep.eq(idRows(12));
+        const nodeFetchBody = responseBody.get.firstCall.returnValue as unknown as PassThrough;
+        expect(nodeFetchBody.listenerCount('data')).to.eq(0);
+        expect(nodeFetchBody.listenerCount('end')).to.eq(0);
+      } finally {
+        responseBody.get.restore();
+      }
     });
 
     // Fails if a retried body resumes at the wrong offset, which only the streamed path can get wrong.
@@ -1222,9 +1234,14 @@ describe('CloudFetchResultHandler', () => {
       });
     });
 
-    // Fails if closing or cancelling the operation leaves a streamed download's request, its body listeners or a
-    // rejected promise alive, or lets a later read return a truncated file.
-    (['close', 'cancel'] as const).forEach((method) => {
+    (
+      [
+        ['close', OperationStateErrorCode.Closed],
+        ['cancel', OperationStateErrorCode.Canceled],
+      ] as const
+    ).forEach(([method, errorCode]) => {
+      // Fails if closing or cancelling the operation leaves a streamed download's request, its body listeners or a
+      // rejected promise alive, or lets a later read return a truncated file or fail with another error.
       it(`should abort a streamed download when the operation is asked to ${method}`, async () => {
         const { body, batchEnds } = createArrowStream(4, 3);
         let requests = 0;
@@ -1237,7 +1254,7 @@ describe('CloudFetchResultHandler', () => {
           res.write(body.subarray(0, batchEnds[1] + 8));
         });
         const emitCloudFetchChunk = sinon.stub();
-        const operation = createOperation(
+        const { operation } = createOperation(
           url,
           { retriesTimeout: 5000 },
           { rowCount: 12, telemetryEmitter: { emitCloudFetchChunk } as any },
@@ -1247,7 +1264,7 @@ describe('CloudFetchResultHandler', () => {
         process.on('unhandledRejection', unhandledRejection);
 
         try {
-          expect(await operation.fetchChunk({ limit: 10000, disableBuffering: true })).to.deep.eq(idRows(3));
+          expect(await operation.fetchChunk({ maxRows: 10000, disableBuffering: true })).to.deep.eq(idRows(3));
           await operation[method]();
 
           await closedRequests[0];
@@ -1264,15 +1281,84 @@ describe('CloudFetchResultHandler', () => {
 
           let error: any;
           try {
-            await fetchAllRows(await operation.getResultHandler());
+            await fetchAllRows((await operation.getResultHandler()) as IResultsProvider<Array<any>>);
           } catch (e) {
             error = e;
           }
-          expect(error?.message).to.be.equal('CloudFetch result stream was abandoned');
+          expect(error).to.be.instanceOf(OperationStateError);
+          expect(error.errorCode).to.eq(errorCode);
         } finally {
           process.removeListener('unhandledRejection', unhandledRejection);
           responseBody.get.restore();
         }
+      });
+
+      // Fails if a fetch that waits for a streamed download when it is aborted fails with another error than the
+      // operation's state error, which callers check to tell a close or cancel apart from a failure.
+      it(`should fail a fetch reading a streamed download with the state error when asked to ${method}`, async () => {
+        const { body } = createArrowStream(1, 3);
+        const url = await startServer((req, res) => {
+          res.writeHead(200, { 'Content-Length': `${body.length}` });
+          // The start of the schema; the rest never comes
+          res.write(body.subarray(0, 10));
+        });
+        const { operation } = createOperation(url, { retriesTimeout: 5000 }, { rowCount: 3 });
+        const { fetchNext } = CloudFetchResultHandler.prototype;
+        let markStreaming: (() => void) | undefined;
+        const streaming = new Promise<void>((resolve) => {
+          markStreaming = resolve;
+        });
+        const handlerFetchNext = sinon
+          .stub(CloudFetchResultHandler.prototype, 'fetchNext')
+          .callsFake(async function fetchAndMarkStreaming(this: CloudFetchResultHandler, options) {
+            const batch = await fetchNext.call(this, options);
+            markStreaming!();
+            return batch;
+          });
+
+        try {
+          const fetching = operation.fetchChunk({ maxRows: 10000, disableBuffering: true }).then(
+            () => undefined,
+            (e) => e,
+          );
+          // The streamed file was passed to the Arrow reader, which waits for the rest of the schema
+          await streaming;
+          await operation[method]();
+          const error = await fetching;
+
+          expect(error).to.be.instanceOf(OperationStateError);
+          expect(error.errorCode).to.eq(errorCode);
+        } finally {
+          handlerFetchNext.restore();
+        }
+      });
+
+      // Fails if a fetch that starts after `close()` or `cancel()` was called, but before its request completed,
+      // downloads results: nothing would abort that download.
+      it(`should start no download for a fetch that starts while the ${method} request is pending`, async () => {
+        let requests = 0;
+        const url = await startServer((req, res) => {
+          requests += 1;
+          res.end(createArrowStream(1, 3).body);
+        });
+        const { context, operation } = createOperation(url, { retriesTimeout: 5000 }, { rowCount: 3 });
+        let respond: (() => void) | undefined;
+        const response = new Promise((resolve) => {
+          respond = () => resolve({ status: { statusCode: TStatusCode.SUCCESS_STATUS } });
+        });
+        sinon.stub(context.driver, `${method}Operation`).returns(response as any);
+
+        const ending = operation[method]();
+        const error = await operation.fetchChunk({ maxRows: 10000, disableBuffering: true }).then(
+          () => undefined,
+          (e) => e,
+        );
+        respond!();
+        await ending;
+
+        expect(error).to.be.instanceOf(OperationStateError);
+        expect(error.errorCode).to.eq(errorCode);
+        expect(requests).to.eq(0);
       });
     });
 
@@ -1301,10 +1387,11 @@ describe('CloudFetchResultHandler', () => {
         () => undefined,
         (error) => error,
       );
-      await handler.close();
+      const closeError = new OperationStateError(OperationStateErrorCode.Closed);
+      handler.close(closeError);
       releaseLinks!();
 
-      expect((await fetching)?.message).to.be.equal('CloudFetch result stream was abandoned');
+      expect(await fetching).to.equal(closeError);
       expect(requests).to.eq(0);
     });
 
