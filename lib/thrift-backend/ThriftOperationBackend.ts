@@ -7,6 +7,7 @@ import {
   TSparkRowSetType,
   TCloseOperationResp,
   TOperationState,
+  TStatus,
   TStatusCode,
   TTableSchema,
 } from '../../thrift/TCLIService_types';
@@ -108,6 +109,12 @@ export default class ThriftOperationBackend implements IOperationBackend {
 
   private resultHandler?: ResultSlicer<any>;
 
+  // Closed with the operation, to abort its streamed result downloads
+  private cloudFetchResultHandler?: CloudFetchResultHandler;
+
+  // Set as soon as `close()` or `cancel()` is called, before its request completes; fetches then fail with it
+  private endError?: OperationStateError;
+
   constructor({
     handle,
     directResults,
@@ -195,6 +202,11 @@ export default class ThriftOperationBackend implements IOperationBackend {
     // user-visible OperationStateError.
     if (isClosed?.()) {
       return [];
+    }
+    // The facade's flag is set only once the close or cancel request succeeded; until then, this keeps a fetch that
+    // started meanwhile from downloading results
+    if (this.endError) {
+      throw this.endError;
     }
 
     const rows = await resultHandler.fetchNext({ limit, disableBuffering });
@@ -351,24 +363,33 @@ export default class ThriftOperationBackend implements IOperationBackend {
 
   public async cancel(): Promise<Status> {
     this.context.getLogger().log(LogLevel.debug, `Cancelling operation with id: ${this.id}`);
-    const driver = await this.context.getDriver();
-    const response = await driver.cancelOperation({
-      operationHandle: this.operationHandle,
+    const error = new OperationStateError(OperationStateErrorCode.Canceled);
+    const status = await this.endWith(error, async () => {
+      const driver = await this.context.getDriver();
+      return driver.cancelOperation({
+        operationHandle: this.operationHandle,
+      });
     });
-    Status.assert(response.status);
-    return new Status(response.status);
+    // Only once cancelled: after a failed cancel the results can still be read
+    this.cloudFetchResultHandler?.close(error);
+    return status;
   }
 
   public async close(): Promise<Status> {
     this.context.getLogger().log(LogLevel.debug, `Closing operation with id: ${this.id}`);
-    const driver = await this.context.getDriver();
-    const response =
-      this.closeOperation ??
-      (await driver.closeOperation({
-        operationHandle: this.operationHandle,
-      }));
-    Status.assert(response.status);
-    return new Status(response.status);
+    const error = new OperationStateError(OperationStateErrorCode.Closed);
+    // Even if the request below fails: results are fetched only once the operation finished, and a finished operation
+    // is closed locally then
+    this.cloudFetchResultHandler?.close(error);
+    return this.endWith(error, async () => {
+      const driver = await this.context.getDriver();
+      return (
+        this.closeOperation ??
+        driver.closeOperation({
+          operationHandle: this.operationHandle,
+        })
+      );
+    });
   }
 
   public async getResultHandler(): Promise<ResultSlicer<any>> {
@@ -395,16 +416,12 @@ export default class ThriftOperationBackend implements IOperationBackend {
           );
           break;
         case TSparkRowSetType.URL_BASED_SET:
-          resultSource = new ArrowResultConverter(
-            this.context,
-            new CloudFetchResultHandler(this.context, this._data, metadata, this.id),
-            metadata,
-            {
-              preserveBigNumericPrecision: this.context.getConfig().preserveBigNumericPrecision ?? false,
-              disableRowMaterialization: this.context.getConfig().disableRowMaterialization ?? false,
-              rowMode: this.rowMode,
-            },
-          );
+          this.cloudFetchResultHandler = new CloudFetchResultHandler(this.context, this._data, metadata, this.id);
+          resultSource = new ArrowResultConverter(this.context, this.cloudFetchResultHandler, metadata, {
+            preserveBigNumericPrecision: this.context.getConfig().preserveBigNumericPrecision ?? false,
+            disableRowMaterialization: this.context.getConfig().disableRowMaterialization ?? false,
+            rowMode: this.rowMode,
+          });
           break;
         // no default
       }
@@ -419,6 +436,21 @@ export default class ThriftOperationBackend implements IOperationBackend {
     }
 
     return this.resultHandler;
+  }
+
+  // Sends a close or cancel request: from its start until it fails, if it does, fetches fail with `error`
+  private async endWith(error: OperationStateError, request: () => Promise<{ status: TStatus }>): Promise<Status> {
+    this.endError = error;
+    try {
+      const { status } = await request();
+      Status.assert(status);
+      return new Status(status);
+    } catch (requestError) {
+      if (this.endError === error) {
+        this.endError = undefined;
+      }
+      throw requestError;
+    }
   }
 
   private processOperationStatusResponse(response: TGetOperationStatusResp) {
