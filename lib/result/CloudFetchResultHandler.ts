@@ -21,6 +21,9 @@ type SettledDownload = { ok: true; batch: ArrowBatch } | { ok: false; error: unk
 // Largest delay `setTimeout` accepts; longer values fire immediately, so they are clamped.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
+// Thrown by reads of a result whose operation was closed or cancelled
+const ABANDONED_MESSAGE = 'CloudFetch result stream was abandoned';
+
 // Wraps a response body error the way `response.buffer()` does, so the retry policy treats it as a network error.
 // Unlike node-fetch, the message leaves out the request URL, which is presigned.
 function toBodyError(error: unknown): unknown {
@@ -131,7 +134,7 @@ class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
 
   public async return(): Promise<IteratorResult<Uint8Array>> {
     if (!this.done) {
-      const error = new Error('CloudFetch result stream was abandoned');
+      const error = new Error(ABANDONED_MESSAGE);
       this.chunks = [];
       this.finish({ error });
       this.controller.abort(error);
@@ -165,6 +168,8 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   // Streamed result files that are still downloading
   private readonly streams = new Set<CloudFetchBodyStream>();
 
+  private closed = false;
+
   private chunkIndex: number = 0;
 
   constructor(
@@ -191,7 +196,14 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
+    if (this.closed) {
+      throw new Error(ABANDONED_MESSAGE);
+    }
     const data = await this.source.fetchNext(options);
+    // No download starts once closed, also for a fetch that was waiting for its links when the operation closed
+    if (this.closed) {
+      throw new Error(ABANDONED_MESSAGE);
+    }
 
     data?.resultLinks?.forEach((link) => {
       this.pendingLinks.push(link);
@@ -233,8 +245,11 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     return batch;
   }
 
-  // Aborts the streamed result files that are still downloading, when the operation is closed or cancelled
+  // When the operation is closed or cancelled, aborts the streamed result files that are still downloading and starts
+  // no more downloads
   public async close() {
+    this.closed = true;
+    this.pendingLinks = [];
     await Promise.all([...this.streams].map((stream) => stream.return()));
   }
 

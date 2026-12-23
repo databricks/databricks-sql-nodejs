@@ -1008,8 +1008,13 @@ describe('CloudFetchResultHandler', () => {
       configOverrides: Partial<ClientConfig>,
       {
         rowCount = 1,
+        lz4Compressed = false,
         telemetryEmitter,
-      }: { rowCount?: number; telemetryEmitter?: BaseClientContextStub['telemetryEmitter'] } = {},
+      }: {
+        rowCount?: number;
+        lz4Compressed?: boolean;
+        telemetryEmitter?: BaseClientContextStub['telemetryEmitter'];
+      } = {},
     ) {
       const context = new BaseClientContextStub({ cloudFetchConcurrentDownloads: 1, ...configOverrides });
       context.telemetryEmitter = telemetryEmitter;
@@ -1027,15 +1032,16 @@ describe('CloudFetchResultHandler', () => {
           },
         ],
       };
-      return { context, rowSet };
+      const metadata = { lz4Compressed, status: { statusCode: TStatusCode.SUCCESS_STATUS } };
+      return { context, rowSet, metadata };
     }
 
     function createHandler(...args: Parameters<typeof createDownload>) {
-      const { context, rowSet } = createDownload(...args);
+      const { context, rowSet, metadata } = createDownload(...args);
       return new CloudFetchResultHandler(
         context,
         new ResultsProviderStub([rowSet], undefined),
-        { lz4Compressed: false, status: { statusCode: TStatusCode.SUCCESS_STATUS } },
+        metadata,
         'statement-1',
       );
     }
@@ -1268,6 +1274,81 @@ describe('CloudFetchResultHandler', () => {
           responseBody.get.restore();
         }
       });
+    });
+
+    // Fails if a fetch that was waiting for its links when the operation closed still downloads them.
+    it('should not start a download for links that arrive after the handler is closed', async () => {
+      let requests = 0;
+      const url = await startServer((req, res) => {
+        requests += 1;
+        res.end(createArrowStream(1, 3).body);
+      });
+      const { context, rowSet, metadata } = createDownload(url, { retriesTimeout: 5000 }, { rowCount: 3 });
+      let releaseLinks: (() => void) | undefined;
+      const linksReady = new Promise<void>((resolve) => {
+        releaseLinks = resolve;
+      });
+      const source: IResultsProvider<TRowSet | undefined> = {
+        hasMore: async () => true,
+        fetchNext: async () => {
+          await linksReady;
+          return rowSet;
+        },
+      };
+      const handler = new CloudFetchResultHandler(context, source, metadata, 'statement-1');
+
+      const fetching = handler.fetchNext({ limit: 10000 }).then(
+        () => undefined,
+        (error) => error,
+      );
+      await handler.close();
+      releaseLinks!();
+
+      expect((await fetching)?.message).to.be.equal('CloudFetch result stream was abandoned');
+      expect(requests).to.eq(0);
+    });
+
+    // Fails if an LZ4 file is streamed into the Arrow reader, or read after the retried request instead of inside it.
+    it('should read an LZ4 compressed file whole inside the retried request', async () => {
+      const ipc = Buffer.concat([sampleArrowSchema, sampleArrowBatch]);
+      const url = await startServer((req, res) => {
+        res.end(compressFrameSync(ipc));
+      });
+      const handler = createHandler(url, { retriesTimeout: 5000 }, { lz4Compressed: true });
+      const responseBody = sinon.spy(Response.prototype, 'body', ['get']);
+      const buffer = sinon.spy(Response.prototype, 'buffer');
+      const { invokeWithRetry } = HttpRetryPolicy.prototype;
+      let buffersReadInRequest: number | undefined;
+      const retryPolicy = sinon
+        .stub(HttpRetryPolicy.prototype, 'invokeWithRetry')
+        .callsFake(function invokeAndCountBuffers(this: HttpRetryPolicy, operation, signal) {
+          return invokeWithRetry.call(
+            this,
+            async () => {
+              const result = await operation();
+              buffersReadInRequest = buffer.callCount;
+              return result;
+            },
+            signal,
+          );
+        });
+
+      try {
+        const batch = await handler.fetchNext({ limit: 10000 });
+
+        expect(batch.stream).to.be.undefined;
+        expect(batch.batches).to.deep.eq([ipc]);
+        expect(buffer.calledOnce).to.be.true;
+        expect(buffersReadInRequest).to.eq(1);
+        const nodeFetchBody = responseBody.get.firstCall.returnValue as unknown as PassThrough;
+        expect(nodeFetchBody.listenerCount('data')).to.eq(0);
+        expect(nodeFetchBody.listenerCount('end')).to.eq(0);
+        expect(nodeFetchBody.listenerCount('error')).to.eq(1); // node-fetch's own handler
+      } finally {
+        retryPolicy.restore();
+        buffer.restore();
+        responseBody.get.restore();
+      }
     });
 
     it('should fail a download whose response headers never arrive with a timeout error', async () => {
