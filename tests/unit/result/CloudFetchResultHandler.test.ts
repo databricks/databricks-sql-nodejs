@@ -10,22 +10,36 @@ import vm from 'vm';
 import { AddressInfo } from 'net';
 import Int64 from 'node-int64';
 import { compressFrameSync } from 'lz4-napi';
-import { Request, Response } from 'node-fetch';
+import { FetchError, Request, Response } from 'node-fetch';
+import {
+  Dictionary,
+  Int32,
+  RecordBatch,
+  RecordBatchReader,
+  Table,
+  Utf8,
+  makeData,
+  tableFromArrays,
+  tableToIPC,
+  vectorFromArray,
+} from 'apache-arrow';
 import { ShouldRetryResult } from '../../../lib/connection/contracts/IRetryPolicy';
 import { HttpTransactionDetails } from '../../../lib/connection/contracts/IConnectionProvider';
 import { LogLevel } from '../../../lib/contracts/IDBSQLLogger';
 import CloudFetchResultHandler from '../../../lib/result/CloudFetchResultHandler';
 import ArrowResultConverter from '../../../lib/result/ArrowResultConverter';
 import ResultsProviderStub from '../.stubs/ResultsProviderStub';
-import { TRowSet, TSparkArrowResultLink, TStatusCode, TTypeId } from '../../../thrift/TCLIService_types';
+import { TRowSet, TSparkArrowResultLink, TStatusCode, TTableSchema, TTypeId } from '../../../thrift/TCLIService_types';
 import { ArrowBatch } from '../../../lib/result/utils';
 import RetryError, { RetryErrorCode } from '../../../lib/errors/RetryError';
+import TelemetryEventEmitter from '../../../lib/telemetry/TelemetryEventEmitter';
 
 import BaseClientContextStub from '../.stubs/ClientContextStub';
 import { ClientConfig } from '../../../lib/contracts/IClientContext';
 import ConnectionProviderStub from '../.stubs/ConnectionProviderStub';
 import HttpRetryPolicy from '../../../lib/connection/connections/HttpRetryPolicy';
 import createLocalhostCertificate from '../.stubs/localhostCertificate';
+import * as fixtureArrowNT from '../../fixtures/compatibility/arrow_native_types';
 
 // `WeakRef` is newer than the ES2018 lib this project compiles against.
 const { WeakRef } = globalThis as unknown as {
@@ -138,6 +152,67 @@ const sampleExpiredRowSet: TRowSet = {
   ],
 };
 
+function createRowSet(...rowCounts: Array<number>): TRowSet {
+  return {
+    startRowOffset: new Int64(0),
+    rows: [],
+    resultLinks: rowCounts.map((rowCount, index) => ({
+      fileLink: `http://example.com/result/${index}`,
+      expiryTime: new Int64(defaultLinkExpiryTime),
+      rowCount: new Int64(rowCount),
+      startRowOffset: new Int64(0),
+      bytesNum: new Int64(0),
+    })),
+  };
+}
+
+const idThriftSchema: TTableSchema = {
+  columns: [
+    {
+      columnName: 'id',
+      typeDesc: { types: [{ primitiveEntry: { type: TTypeId.DOUBLE_TYPE } }] },
+      position: 1,
+    },
+  ],
+};
+
+// Record batches of 4, 3 and 3 rows with ids 0 to 9
+const idBatches = tableFromArrays({ id: Float64Array.from({ length: 10 }, (unused, index) => index) }).batches[0];
+const [batchA, batchB, batchC] = [idBatches.slice(0, 4), idBatches.slice(4, 7), idBatches.slice(7, 10)];
+
+function idRows(start: number, count: number) {
+  return Array.from({ length: count }, (unused, index) => ({ id: start + index }));
+}
+
+async function fetchAllRows(converter: ArrowResultConverter) {
+  const rows: Array<any> = [];
+  do {
+    // eslint-disable-next-line no-await-in-loop
+    rows.push(...(await converter.fetchNext({ limit: 10000 })));
+  } while (await converter.hasMore()); // eslint-disable-line no-await-in-loop
+  return rows;
+}
+
+// Encodes record batches as one Arrow IPC stream and splits it into its messages: the schema, each record
+// batch and the end-of-stream marker
+function encodeMessages(batches: Array<RecordBatch>): Array<Buffer> {
+  const { schema } = batches[0];
+  const encode = (items: Array<RecordBatch>) => Buffer.from(tableToIPC(new Table(schema, items), 'stream'));
+  const stream = encode(batches);
+  const endLength = 8;
+  const schemaLength = encode([]).length - endLength;
+  const messages = [stream.subarray(0, schemaLength)];
+  let offset = schemaLength;
+  for (const batch of batches) {
+    const length = encode([batch]).length - schemaLength - endLength;
+    messages.push(stream.subarray(offset, offset + length));
+    offset += length;
+  }
+  messages.push(stream.subarray(offset));
+  expect(messages[messages.length - 1]).to.have.lengthOf(endLength);
+  return messages;
+}
+
 class ClientContextStub extends BaseClientContextStub {
   public connectionProvider = sinon.stub(new ConnectionProviderStub());
 
@@ -187,16 +262,9 @@ describe('CloudFetchResultHandler', () => {
     }
 
     case3: {
+      context.invokeWithRetryStub.resolves({ request: new Request('localhost'), response: new Response('') });
       result['pendingLinks'] = [];
-      result['downloadTasks'] = [
-        Promise.resolve({
-          ok: true,
-          batch: {
-            batches: [],
-            rowCount: 0,
-          },
-        }),
-      ];
+      result['downloadTasks'] = [result['startDownload'](sampleRowSet1.resultLinks![0])];
       expect(await result.hasMore()).to.be.true;
     }
   });
@@ -349,13 +417,13 @@ describe('CloudFetchResultHandler', () => {
 
     // The consumer typically stops iterating once `fetchNext` throws. The remaining prefetched
     // downloads must NOT reject (which would surface as `unhandledRejection`) — they should be
-    // reflected into a settled value with the failure captured.
+    // reflected into a settled value with the failure captured, and thrown only when the file is read.
     const remaining = result['downloadTasks'];
     expect(remaining.length).to.be.equal(clientConfig.cloudFetchConcurrentDownloads - 1);
-    const settled = await Promise.allSettled(remaining);
+    const settled = await Promise.allSettled(remaining.map((file) => file.next()));
     for (const outcome of settled) {
-      expect(outcome.status).to.be.equal('fulfilled');
-      expect((outcome as PromiseFulfilledResult<any>).value.ok).to.be.equal(false);
+      expect(outcome.status).to.be.equal('rejected');
+      expect((outcome as PromiseRejectedResult).reason.code).to.be.equal('ECONNRESET');
     }
   });
 
@@ -778,7 +846,7 @@ describe('CloudFetchResultHandler', () => {
     function createHandler(response: Response) {
       const context = new ClientContextStub({ cloudFetchConcurrentDownloads: 1 });
       context.invokeWithRetryStub.resolves({ request: new Request('http://localhost'), response });
-      return new CloudFetchResultHandler(context, new ResultsProviderStub([sampleRowSet1], undefined), {
+      return new CloudFetchResultHandler(context, new ResultsProviderStub([createRowSet(1)], undefined), {
         status: { statusCode: TStatusCode.SUCCESS_STATUS },
       });
     }
@@ -795,12 +863,17 @@ describe('CloudFetchResultHandler', () => {
       body.once('data', () => body.on('error', later));
       const errorsBefore = body.listeners('error');
       const handler = createHandler(response);
-      setImmediate(() => body.end(sampleArrowBatch));
+      setImmediate(() => {
+        body.write(sampleArrowSchema);
+        body.end(sampleArrowBatch);
+      });
 
       const batch = await handler.fetchNext({ limit: 10000 });
+      // The batch is handed out as soon as it arrives; the reader's listeners go once the body ends, which the
+      // next fetchNext waits for
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({ batches: [], rowCount: 0 });
 
-      expect(batch.batches).to.deep.eq([sampleArrowBatch]);
-      expect(response.bodyUsed).to.be.true;
+      expect(batch.batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
       expect(body.listeners('data')).to.deep.eq([existing[0]]);
       expect(body.listeners('end')).to.deep.eq([existing[1]]);
       expect(body.listeners('error')).to.deep.eq([...errorsBefore, later]);
@@ -814,17 +887,22 @@ describe('CloudFetchResultHandler', () => {
       const response = new Response(body);
       const errorsBefore = body.listeners('error');
       const handler = createHandler(response);
-      setImmediate(() => body.destroy(new Error('body interrupted')));
+      setImmediate(() => {
+        body.write(sampleArrowSchema);
+        body.destroy(new Error('body interrupted'));
+      });
 
-      let thrown: unknown;
+      let thrown: any;
       try {
         await handler.fetchNext({ limit: 10000 });
       } catch (error) {
         thrown = error;
       }
 
-      expect(thrown).to.be.instanceOf(Error);
-      expect(response.bodyUsed).to.be.true;
+      // Same error as node-fetch's own body reader, which the retry policy treats as a network error
+      expect(thrown).to.be.instanceOf(FetchError);
+      expect(thrown.type).to.eq('system');
+      expect(thrown.message).to.eq('Invalid response body while trying to fetch : body interrupted');
       expect(body.listenerCount('data')).to.eq(0);
       expect(body.listenerCount('end')).to.eq(0);
       expect(body.listeners('error')).to.deep.eq(errorsBefore);
@@ -934,6 +1012,217 @@ describe('CloudFetchResultHandler', () => {
     });
   });
 
+  describe('streamed record batches', () => {
+    // A handler over one stream body per link, and a converter over the handler
+    function createPipeline(rowSet: TRowSet, bodies: Array<PassThrough>) {
+      const context = new ClientContextStub({ cloudFetchConcurrentDownloads: 1 });
+      context.invokeWithRetryStub.callsFake(async () => ({
+        request: new Request('http://localhost'),
+        response: new Response(bodies.shift()),
+      }));
+      const source = new ResultsProviderStub([rowSet], undefined);
+      const handler = new CloudFetchResultHandler(context, source, {
+        lz4Compressed: false,
+        status: { statusCode: TStatusCode.SUCCESS_STATUS },
+      });
+      const converter = new ArrowResultConverter(context, handler, { schema: idThriftSchema });
+      return { context, source, handler, converter };
+    }
+
+    it('returns the first record batch before the rest of the file arrives', async () => {
+      const [schema, messageA, messageB, end] = encodeMessages([batchA, batchB]);
+      const first = new PassThrough();
+      const second = new PassThrough();
+      const { converter } = createPipeline(createRowSet(7, 3), [first, second]);
+
+      first.write(Buffer.concat([schema, messageA]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+
+      first.end(Buffer.concat([messageB, end]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(4, 3));
+
+      second.end(Buffer.concat(encodeMessages([batchC])));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(7, 3));
+      expect(await converter.hasMore()).to.be.false;
+    });
+
+    it('returns an empty body as one empty buffer with the link row count', async () => {
+      const body = new PassThrough();
+      const { handler } = createPipeline(createRowSet(5), [body]);
+
+      body.end();
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({ batches: [Buffer.alloc(0)], rowCount: 5 });
+    });
+
+    it('returns the bytes from an unexpected message on as one buffer with the rows left', async () => {
+      const [schema, messageA, end] = encodeMessages([batchA]);
+      const body = new PassThrough();
+      const { handler } = createPipeline(createRowSet(10), [body]);
+
+      // A second schema where a record batch is expected
+      body.write(Buffer.concat([schema, messageA, schema]));
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({ batches: [schema, messageA], rowCount: 4 });
+
+      body.end(end);
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({
+        batches: [schema, Buffer.concat([schema, end])],
+        rowCount: 6,
+      });
+    });
+
+    describe('matches the whole-file decode of every type', () => {
+      const [fixtureBatch] = RecordBatchReader.from([
+        fixtureArrowNT.arrowSchema,
+        fixtureArrowNT.rowSets[0].arrowBatches![0].batch,
+      ]).readAll();
+      const replaceColumns = (replace: (index: number) => any) =>
+        new RecordBatch(
+          fixtureBatch.schema,
+          makeData({
+            type: fixtureBatch.data.type,
+            length: 1,
+            nullCount: 0,
+            children: fixtureBatch.schema.fields.map((field, index) => replace(index)),
+          }),
+        );
+      const emptyStrings = replaceColumns((index) => {
+        const { type } = fixtureBatch.schema.fields[index];
+        return type instanceof Utf8 ? vectorFromArray([''], type).data[0] : fixtureBatch.data.children[index];
+      });
+      const nulls = replaceColumns((index) => vectorFromArray([null], fixtureBatch.schema.fields[index].type).data[0]);
+      const batches = [fixtureBatch, fixtureBatch.slice(0, 0), emptyStrings, nulls, fixtureBatch];
+      const messages = encodeMessages(batches);
+      const stream = Buffer.concat(messages);
+      const rowCount = 4;
+
+      // Offsets at which the body is split into chunks
+      const chunkings: Record<string, Array<number>> = {
+        'one byte at a time': Array.from({ length: stream.length }, (unused, index) => index),
+        'chunks splitting each length prefix': [
+          0,
+          ...messages.map((message, index) =>
+            messages.slice(0, index).reduce((offset, previous) => offset + previous.length, 3),
+          ),
+        ],
+        '64 KB chunks': Array.from({ length: Math.ceil(stream.length / 65536) }, (unused, index) => index * 65536),
+      };
+      const options = [
+        { rowMode: 'object' as const, preserveBigNumericPrecision: false },
+        { rowMode: 'object' as const, preserveBigNumericPrecision: true },
+        { rowMode: 'array' as const, preserveBigNumericPrecision: false },
+        { rowMode: 'array' as const, preserveBigNumericPrecision: true },
+      ];
+
+      for (const [name, offsets] of Object.entries(chunkings)) {
+        for (const converterOptions of options) {
+          it(`${name}, ${JSON.stringify(converterOptions)}`, async () => {
+            const context = new BaseClientContextStub();
+            const wholeFile = new ArrowResultConverter(
+              context,
+              new ResultsProviderStub([{ batches: [stream], rowCount }], { batches: [], rowCount: 0 }),
+              { schema: fixtureArrowNT.schema },
+              converterOptions,
+            );
+            const expected = await fetchAllRows(wholeFile);
+            expect(expected).to.have.lengthOf(rowCount);
+            expect(Object.values(expected[1])).to.include('');
+            expect(Object.values(expected[2]).every((value) => value === null)).to.be.true;
+
+            const body = new PassThrough();
+            const { handler } = createPipeline(createRowSet(rowCount), [body]);
+            const fetchNext = sinon.spy(handler, 'fetchNext');
+            const streamed = new ArrowResultConverter(
+              context,
+              handler,
+              { schema: fixtureArrowNT.schema },
+              converterOptions,
+            );
+            offsets.forEach((offset, index) => body.write(stream.subarray(offset, offsets[index + 1])));
+            body.end();
+
+            expect(await fetchAllRows(streamed)).to.deep.eq(expected);
+            const handedOut = await Promise.all(fetchNext.returnValues);
+            expect(handedOut[0].batches[0]).to.deep.eq(messages[0]);
+            expect(handedOut.reduce((sum, item) => sum + item.rowCount, 0)).to.eq(rowCount);
+          });
+        }
+      }
+    });
+
+    it('stops at the link row count inside a later record batch', async () => {
+      const [schema, messageA, messageB, messageC, end] = encodeMessages([batchA, batchB, batchC]);
+      const body = new PassThrough();
+      const { handler, converter } = createPipeline(createRowSet(6), [body]);
+      const fetchNext = sinon.spy(handler, 'fetchNext');
+
+      body.write(Buffer.concat([schema, messageA]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+      body.end(Buffer.concat([messageB, messageC, end]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(4, 2));
+      expect(await converter.hasMore()).to.be.false;
+
+      const handedOut = await Promise.all(fetchNext.returnValues);
+      expect(handedOut.map((item) => item.rowCount).filter((rowCount) => rowCount > 0)).to.deep.eq([4, 2]);
+    });
+
+    it('returns every row of a file with fewer rows than its link row count', async () => {
+      const body = new PassThrough();
+      const { converter } = createPipeline(createRowSet(100), [body]);
+      body.end(Buffer.concat(encodeMessages([batchA, batchB, batchC])));
+
+      expect(await fetchAllRows(converter)).to.deep.eq(idRows(0, 10));
+      expect(await converter.hasMore()).to.be.false;
+    });
+
+    it('returns a file with a dictionary-encoded column whole', async () => {
+      const table = new Table({ name: vectorFromArray(['a', 'b', 'a'], new Dictionary(new Utf8(), new Int32())) });
+      const stream = Buffer.from(tableToIPC(table, 'stream'));
+      const body = new PassThrough();
+      const { handler } = createPipeline(createRowSet(3), [body]);
+      body.write(stream.subarray(0, 100));
+      body.end(stream.subarray(100));
+
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.eq({ batches: [stream], rowCount: 3 });
+    });
+
+    it('settles overlapping hasMore and fetchNext calls waiting on the same file', async () => {
+      const [schema, messageA, messageB, end] = encodeMessages([batchA, batchB]);
+      const body = new PassThrough();
+      const { converter } = createPipeline(createRowSet(7), [body]);
+
+      body.write(Buffer.concat([schema, messageA]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+      const pending = Promise.all([converter.hasMore(), converter.hasMore(), converter.fetchNext({ limit: 10000 })]);
+      body.end(Buffer.concat([messageB, end]));
+
+      expect(await pending).to.deep.eq([true, true, idRows(4, 3)]);
+      expect(await converter.hasMore()).to.be.false;
+    });
+
+    it('requests results once per file and downloads the next file once the current one is read', async () => {
+      const [schema, messageA, messageB, messageC, end] = encodeMessages([batchA, batchB, batchC]);
+      const first = new PassThrough();
+      const second = new PassThrough();
+      const { context, source, converter } = createPipeline(createRowSet(10, 4), [first, second]);
+      const sourceFetchNext = sinon.spy(source, 'fetchNext');
+
+      first.write(Buffer.concat([schema, messageA]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+      first.write(messageB);
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(4, 3));
+      first.end(Buffer.concat([messageC, end]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(7, 3));
+      expect(sourceFetchNext.callCount).to.eq(1);
+      expect(context.invokeWithRetryStub.callCount).to.eq(1);
+
+      second.end(Buffer.concat([schema, messageA, end]));
+      expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+      expect(await converter.hasMore()).to.be.false;
+      expect(sourceFetchNext.callCount).to.eq(2);
+      expect(context.invokeWithRetryStub.callCount).to.eq(2);
+    });
+  });
+
   describe('download deadline', () => {
     let server: http.Server | undefined;
 
@@ -1019,17 +1308,13 @@ describe('CloudFetchResultHandler', () => {
 
       try {
         expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq([{ 1: 1 }]);
-        expect(buffer.calledOnce).to.be.true;
+        // The stream body is split into its messages as it arrives instead of being buffered whole
+        expect(buffer.called).to.be.false;
         expect(arrayBuffer.called).to.be.false;
-        expect(buffer.firstCall.thisValue.body).to.have.property('pipe').that.is.a('function');
-        expect(buffer.firstCall.thisValue.body.listenerCount('data')).to.eq(0);
-        expect(buffer.firstCall.thisValue.body.listenerCount('end')).to.eq(0);
-        expect(buffer.firstCall.thisValue.body.listenerCount('error')).to.eq(1);
-        const downloaded = await buffer.firstCall.returnValue;
-        expect(downloaded).to.deep.eq(body);
-        expect(downloaded.length).to.be.lt(Buffer.poolSize >>> 1);
-        expect(downloaded.buffer.byteLength).to.be.gt(downloaded.length);
-        expect((await fetchNext.firstCall.returnValue).batches[0]).to.equal(downloaded);
+        const { batches } = await fetchNext.firstCall.returnValue;
+        expect(batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
+        // Small messages are copied into pooled buffers, which Arrow decodes in place
+        batches.forEach((message) => expect(message.buffer.byteLength).to.be.gt(message.length));
       } finally {
         fetchNext.restore();
         arrayBuffer.restore();
@@ -1131,7 +1416,7 @@ describe('CloudFetchResultHandler', () => {
       const { value, error } = await fetchWithin(handler, 1500);
 
       expect(error).to.be.undefined;
-      expect(value?.batches).to.deep.eq([body]);
+      expect(value?.batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
     });
 
     it('should clamp a retriesTimeout that is too large for a timer instead of disabling the deadline', async () => {
@@ -1160,7 +1445,177 @@ describe('CloudFetchResultHandler', () => {
       const { value, error } = await fetchWithin(handler, 1500);
 
       expect(error).to.be.undefined;
-      expect(value?.batches).to.deep.eq([body]);
+      expect(value?.batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
+    });
+
+    describe('when a streamed body fails', () => {
+      class RecordingRetryPolicy extends HttpRetryPolicy {
+        public readonly networkErrors: Array<any> = [];
+
+        protected isRetryableNetworkError(error: unknown): boolean {
+          this.networkErrors.push(error);
+          return super.isRetryableNetworkError(error);
+        }
+      }
+
+      // A converter over a handler for one file at `fileLink`, with a real retry policy
+      function createConverter(fileLink: string, rowCount: number, configOverrides: Partial<ClientConfig>) {
+        const context = new BaseClientContextStub({ cloudFetchConcurrentDownloads: 1, ...configOverrides });
+        const retryPolicy = new RecordingRetryPolicy(context);
+        sinon.stub(context.connectionProvider, 'getRetryPolicy').resolves(retryPolicy);
+        const emitCloudFetchChunk = sinon.spy();
+        context.telemetryEmitter = { emitCloudFetchChunk } as unknown as TelemetryEventEmitter;
+        const rowSet = createRowSet(rowCount);
+        rowSet.resultLinks![0].fileLink = fileLink;
+        const handler = new CloudFetchResultHandler(
+          context,
+          new ResultsProviderStub([rowSet], undefined),
+          { lz4Compressed: false, status: { statusCode: TStatusCode.SUCCESS_STATUS } },
+          'statement-1',
+        );
+        const converter = new ArrowResultConverter(context, handler, { schema: idThriftSchema });
+        return { handler, converter, retryPolicy, emitCloudFetchChunk };
+      }
+
+      const messages = encodeMessages([batchA, batchB, batchC]);
+      const body = Buffer.concat(messages);
+      const schemaAndA = Buffer.concat(messages.slice(0, 2));
+      const retryConfig = { retryDelayMin: 1, retryDelayMax: 10, retriesTimeout: 5000 };
+
+      it('retries a body that fails with the rest of the rows', async () => {
+        let attempts = 0;
+        let resetFirstAttempt = () => {};
+        const url = await startServer((req, res) => {
+          attempts += 1;
+          res.writeHead(200, { 'Content-Length': `${body.length}` });
+          if (attempts === 1) {
+            res.write(schemaAndA);
+            resetFirstAttempt = () => res.socket!.resetAndDestroy();
+          } else {
+            res.end(body);
+          }
+        });
+        const { converter, retryPolicy, emitCloudFetchChunk } = createConverter(url, 10, retryConfig);
+
+        expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+        resetFirstAttempt();
+
+        expect(await fetchAllRows(converter)).to.deep.eq(idRows(4, 6));
+        expect(attempts).to.eq(2);
+        expect(retryPolicy.networkErrors).to.have.lengthOf(1);
+        expect(retryPolicy.networkErrors[0]).to.be.instanceOf(FetchError);
+        expect(retryPolicy.networkErrors[0].type).to.eq('system');
+        expect(retryPolicy.networkErrors[0].code).to.eq('ECONNRESET');
+        expect(emitCloudFetchChunk.calledOnce).to.be.true;
+        expect(emitCloudFetchChunk.firstCall.args[0]).to.include({ chunkIndex: 0, bytes: body.length });
+      });
+
+      it('retries a body that failed before it was read', async () => {
+        let attempts = 0;
+        const url = await startServer((req, res) => {
+          attempts += 1;
+          res.end(body);
+        });
+        const { handler, converter, retryPolicy, emitCloudFetchChunk } = createConverter(url, 10, retryConfig);
+        // The first body fails and emits all its events before it is read, like a connection that breaks in
+        // the same socket read as the response headers
+        const readBodyInto = (handler as any).readBodyInto.bind(handler);
+        sinon.stub(handler as any, 'readBodyInto').callsFake(async (response: any, file: any) => {
+          if (attempts === 1) {
+            const responseBody: PassThrough = response.body;
+            const closed = new Promise((resolve) => {
+              responseBody.once('close', resolve);
+            });
+            responseBody.destroy(Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }));
+            await closed;
+          }
+          return readBodyInto(response, file);
+        });
+
+        const startedAt = Date.now();
+        expect(await fetchAllRows(converter)).to.deep.eq(idRows(0, 10));
+        expect(Date.now() - startedAt).to.be.lt(1000);
+        expect(attempts).to.eq(2);
+        expect(retryPolicy.networkErrors).to.have.lengthOf(1);
+        expect(retryPolicy.networkErrors[0]).to.be.instanceOf(FetchError);
+        expect(retryPolicy.networkErrors[0].type).to.eq('system');
+        expect(retryPolicy.networkErrors[0].code).to.eq('ECONNRESET');
+        expect(emitCloudFetchChunk.calledOnce).to.be.true;
+        expect(emitCloudFetchChunk.firstCall.args[0]).to.include({ chunkIndex: 0, bytes: body.length });
+      });
+
+      it('throws the download error once retries are exhausted', async () => {
+        let attempts = 0;
+        let resetFirstAttempt = () => {};
+        const url = await startServer((req, res) => {
+          attempts += 1;
+          if (attempts === 1) {
+            res.writeHead(200, { 'Content-Length': `${body.length}` });
+            res.write(schemaAndA);
+            resetFirstAttempt = () => res.socket!.resetAndDestroy();
+          } else {
+            req.socket.resetAndDestroy();
+          }
+        });
+        const { handler, converter } = createConverter(`${url}?sig=SECRET_SIGNATURE`, 10, {
+          ...retryConfig,
+          retryMaxAttempts: 2,
+        });
+        const fetchNext = sinon.spy(handler, 'fetchNext');
+
+        expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+        resetFirstAttempt();
+        // Reading ahead fails, but the error is thrown by the next `fetchNext`
+        expect(await converter.hasMore()).to.be.true;
+        let thrown: any;
+        try {
+          await converter.fetchNext({ limit: 10000 });
+        } catch (error) {
+          thrown = error;
+        }
+
+        expect(thrown).to.be.instanceOf(RetryError);
+        expect(thrown).to.equal(await fetchNext.lastCall.returnValue.catch((error) => error));
+        expect(thrown.errorCode).to.eq(RetryErrorCode.AttemptsExceeded);
+        expect(thrown.message).to.eq(
+          'CloudFetch result download failed: Max retry count exceeded (last error: network error ECONNRESET)',
+        );
+        expect(thrown.stack).to.not.contain('SECRET_SIGNATURE');
+        expect(attempts).to.eq(2);
+      });
+
+      it('fails a body that stalls with a timeout error', async () => {
+        const url = await startServer((req, res) => {
+          res.writeHead(200, { 'Content-Length': `${body.length}` });
+          res.write(schemaAndA);
+        });
+        const { converter } = createConverter(url, 10, { retriesTimeout: 300 });
+        const setTimeoutSpy = sinon.spy(global, 'setTimeout');
+        const clearTimeoutSpy = sinon.spy(global, 'clearTimeout');
+
+        let thrown: any;
+        let deadlineTimers: Array<NodeJS.Timeout>;
+        try {
+          expect(await converter.fetchNext({ limit: 10000 })).to.deep.eq(idRows(0, 4));
+          try {
+            await converter.fetchNext({ limit: 10000 });
+          } catch (error) {
+            thrown = error;
+          }
+          deadlineTimers = setTimeoutSpy
+            .getCalls()
+            .filter((call) => call.args[1] === 300)
+            .map((call) => call.returnValue);
+        } finally {
+          setTimeoutSpy.restore();
+          clearTimeoutSpy.restore();
+        }
+
+        expect(thrown).to.be.instanceOf(RetryError);
+        expect(thrown.errorCode).to.eq(RetryErrorCode.TimeoutExceeded);
+        expect(deadlineTimers).to.have.lengthOf(1);
+        expect(clearTimeoutSpy.calledWith(deadlineTimers[0])).to.be.true;
+      });
     });
   });
 });

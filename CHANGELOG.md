@@ -6,6 +6,8 @@
 
 - Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set.
 
+- Thrift CloudFetch returns the rows of an uncompressed result file as its record batches arrive, instead of after the whole file is downloaded, which shortens the time to the first rows. A download that fails after some rows were returned is retried without returning them twice; if it still fails, `fetchChunk()` throws after those rows. `fetchChunk()` also no longer waits for the next Arrow record batch before returning the current one; `hasMoreRows()` reads it ahead instead, and an error doing so is thrown by the next `fetchChunk()`.
+
 ## 3.2.0
 
 - Upgrade the kernel backend to [kernel 1.7.0](https://github.com/databricks/databricks-sql-kernel/releases/tag/v1.7.0). TLS connections offer post-quantum key exchange by default; set `DATABRICKS_KERNEL_DISABLE_PQC=1` to disable it.
