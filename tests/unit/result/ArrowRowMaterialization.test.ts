@@ -103,8 +103,9 @@ describe('Arrow row materialization', () => {
           (converter as any).getRows(batch, values.length),
           columns[0].expected.map((amount) => (rowMode === 'array' ? [amount] : { amount })),
         );
-        // The stubbed values must be the ones converted, or the byteLength checks prove nothing.
-        sinon.assert.callCount(get, values.length);
+        // Safe-integer values are read from the column words without `Vector.get`. The unsafe
+        // ones must be the stubbed values converted, or the byteLength checks prove nothing.
+        expect(get.args.map(([index]) => index)).to.deep.equal(unsafe.map((value, index) => safe.length + index));
         byteLengthReads.slice(0, safe.length).forEach((read) => sinon.assert.notCalled(read));
         byteLengthReads.slice(safe.length).forEach((read) => sinon.assert.called(read));
       } finally {

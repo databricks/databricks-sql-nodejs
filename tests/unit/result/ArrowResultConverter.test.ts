@@ -1,8 +1,24 @@
 import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
-import { Table, tableFromArrays, tableToIPC, RecordBatch, TypeMap, Decimal, vectorFromArray, util } from 'apache-arrow';
+import {
+  Table,
+  tableFromArrays,
+  tableToIPC,
+  RecordBatch,
+  TypeMap,
+  DataType,
+  Decimal,
+  DateDay,
+  Int32,
+  Int64,
+  Utf8,
+  makeData,
+  vectorFromArray,
+  util,
+} from 'apache-arrow';
 import ArrowResultConverter, { bigNumDecimalToString } from '../../../lib/result/ArrowResultConverter';
+import { RowMode } from '../../../lib/contracts/IDBSQLSession';
 import { ArrowBatch } from '../../../lib/result/utils';
 import ResultsProviderStub from '../.stubs/ResultsProviderStub';
 import { TTableSchema, TTypeId } from '../../../thrift/TCLIService_types';
@@ -84,6 +100,36 @@ function createSampleRecordBatch(start: number, count: number) {
 function createSampleArrowBatch<T extends TypeMap>(...recordBatches: RecordBatch<T>[]) {
   const table = new Table(recordBatches);
   return Buffer.from(tableToIPC(table));
+}
+
+function createThriftSchema(columns: Array<[string, TTypeId]>): TTableSchema {
+  return {
+    columns: columns.map(([columnName, type], index) => ({
+      columnName,
+      typeDesc: { types: [{ primitiveEntry: { type } }] },
+      position: index + 1,
+    })),
+  };
+}
+
+// Little-endian 32-bit words of a Decimal128 unscaled value.
+function decimalWords(unscaled: string): Uint32Array {
+  const unsigned = BigInt.asUintN(128, BigInt(unscaled));
+  return Uint32Array.from([0, 32, 64, 96], (shift) => Number((unsigned >> BigInt(shift)) & BigInt('4294967295')));
+}
+
+// Round-trips `batch` through Arrow IPC and the converter, as the result handlers do.
+async function convertRecordBatch(
+  batch: RecordBatch,
+  schema: TTableSchema,
+  options: { preserveBigNumericPrecision?: boolean; rowMode?: RowMode } = {},
+) {
+  const rowSetProvider = new ResultsProviderStub(
+    [{ batches: [createSampleArrowBatch(batch)], rowCount: batch.numRows }],
+    emptyItem,
+  );
+  const converter = new ArrowResultConverter(new ClientContextStub(), rowSetProvider, { schema }, options);
+  return converter.fetchNext({ limit: 10000 });
 }
 
 describe('ArrowResultConverter', () => {
@@ -308,5 +354,163 @@ describe('ArrowResultConverter', () => {
     expect(bigNumDecimalToString(fromArrow(3), 2)).to.equal('-0.05');
     expect(bigNumDecimalToString(fromArrow(4), 0)).to.equal('12345');
     expect(bigNumDecimalToString(BigInt('-1234567890123456789'), 4)).to.equal('-123456789012345.6789');
+  });
+
+  const rowModes: Array<RowMode> = ['object', 'array'];
+
+  function decimalRecordBatch(unscaled: Array<string>, scale: number, precision: number) {
+    return new RecordBatch({
+      d: vectorFromArray(unscaled.map(decimalWords), new Decimal(scale, precision, 128)).data[0],
+    });
+  }
+
+  it('converts safe-integer DECIMAL values in both precision modes and row modes', async () => {
+    // Catches sign-extension / word-order bugs when reading Decimal128 words, and
+    // any drift between the string built from the unscaled number and the BigNum path.
+    const unscaled = ['0', '1', '-1', '12345', '-12345', '5', '-5', '9007199254740991', '-9007199254740991'];
+    const exact = [
+      '0.00',
+      '0.01',
+      '-0.01',
+      '123.45',
+      '-123.45',
+      '0.05',
+      '-0.05',
+      '90071992547409.91',
+      '-90071992547409.91',
+    ];
+    const batch = decimalRecordBatch(unscaled, 2, 18);
+    const schema = createThriftSchema([['d', TTypeId.DECIMAL_TYPE]]);
+    for (const rowMode of rowModes) {
+      const wrap = (value: unknown) => (rowMode === 'array' ? [value] : { d: value });
+      // eslint-disable-next-line no-await-in-loop
+      expect(await convertRecordBatch(batch, schema, { rowMode })).to.deep.equal(
+        unscaled.map((value) => wrap(Number(value) / 100)),
+      );
+      // eslint-disable-next-line no-await-in-loop
+      expect(await convertRecordBatch(batch, schema, { rowMode, preserveBigNumericPrecision: true })).to.deep.equal(
+        exact.map(wrap),
+      );
+    }
+  });
+
+  it('converts DECIMAL values beyond the safe-integer range exactly as the BigNum path', async () => {
+    // Catches a fast path that truncates values needing more than 53 bits or exceeding int64.
+    const unscaled = ['9007199254740992', '9223372036854775807', '-9223372036854775808', '1' + '0'.repeat(37)];
+    for (const scale of [0, 10]) {
+      const batch = decimalRecordBatch(unscaled, scale, 38);
+      const schema = createThriftSchema([['d', TTypeId.DECIMAL_TYPE]]);
+      const fromBigNum = unscaled.map((value) => util.bigNumToBigInt(util.BN.decimal(decimalWords(value))));
+      // eslint-disable-next-line no-await-in-loop
+      expect(await convertRecordBatch(batch, schema)).to.deep.equal(
+        fromBigNum.map((value) => ({ d: Number(value) / 10 ** scale })),
+      );
+      // eslint-disable-next-line no-await-in-loop
+      expect(await convertRecordBatch(batch, schema, { preserveBigNumericPrecision: true })).to.deep.equal(
+        fromBigNum.map((value) => ({ d: bigNumDecimalToString(value, scale) })),
+      );
+    }
+  });
+
+  it('decodes STRING values exactly like TextDecoder, including BOM and invalid sequences', async () => {
+    // Catches lost leading-BOM stripping and replacement-character differences.
+    const cells = [
+      [],
+      [0x61],
+      [...Buffer.from('é漢字')],
+      [...Buffer.from('😀')],
+      [0xef, 0xbb, 0xbf, 0x78],
+      [0xef, 0xbb, 0xbf],
+      [0x78, 0xef, 0xbb, 0xbf],
+      [0xc3, 0x28],
+      [0xed, 0xa0, 0x80],
+      [0xf0, 0x9f],
+    ];
+    const valueOffsets = new Int32Array(cells.length + 1);
+    cells.forEach((cell, index) => {
+      valueOffsets[index + 1] = valueOffsets[index] + cell.length;
+    });
+    const data = makeData({
+      type: new Utf8(),
+      length: cells.length,
+      nullCount: 0,
+      valueOffsets,
+      data: Uint8Array.from(([] as Array<number>).concat(...cells)),
+    });
+    const decoder = new TextDecoder('utf-8');
+    expect(
+      await convertRecordBatch(new RecordBatch({ s: data }), createThriftSchema([['s', TTypeId.STRING_TYPE]])),
+    ).to.deep.equal(cells.map((cell) => ({ s: decoder.decode(Uint8Array.from(cell)) })));
+  });
+
+  it('converts DATE values to Date instances', async () => {
+    // Catches a wrong epoch scale or a Date-to-number type change.
+    const days = [0, 1, -1, -719162, 2932896];
+    const data = makeData({ type: new DateDay(), data: Int32Array.from(days) });
+    const rows = await convertRecordBatch(new RecordBatch({ d: data }), createThriftSchema([['d', TTypeId.DATE_TYPE]]));
+    expect(rows).to.have.length(days.length);
+    rows.forEach((row, index) => {
+      expect(row.d).to.be.instanceOf(Date);
+      expect(row.d.getTime()).to.equal(86400000 * days[index]);
+    });
+  });
+
+  it('places nulls at the same rows for every column type, across validity bytes', async () => {
+    // Catches validity-bitmap or offset misuse; nulls straddle the byte boundary at row 8.
+    const nullRows = new Set([0, 7, 8, 9, 19]);
+    const rowIndexes = Array.from({ length: 20 }, (unused, index) => index);
+    const column = (type: DataType, make: (index: number) => unknown) =>
+      vectorFromArray(
+        rowIndexes.map((index) => (nullRows.has(index) ? null : make(index))),
+        type,
+      ).data[0];
+    const batch = new RecordBatch({
+      orderkey: column(new Int64(), (index) => BigInt(index * 1000)),
+      linenumber: column(new Int32(), (index) => index),
+      quantity: column(new Decimal(2, 18, 128), (index) => decimalWords(String(index * 101))),
+      comment: column(new Utf8(), (index) => `comment ${index}`),
+      shipdate: column(new DateDay(), (index) => new Date(86400000 * (9000 + index))),
+    });
+    const schema = createThriftSchema([
+      ['orderkey', TTypeId.BIGINT_TYPE],
+      ['linenumber', TTypeId.INT_TYPE],
+      ['quantity', TTypeId.DECIMAL_TYPE],
+      ['comment', TTypeId.STRING_TYPE],
+      ['shipdate', TTypeId.DATE_TYPE],
+    ]);
+    const expected = rowIndexes.map((index) =>
+      nullRows.has(index)
+        ? [null, null, null, null, null]
+        : [index * 1000, index, (index * 101) / 100, `comment ${index}`, new Date(86400000 * (9000 + index))],
+    );
+    expect(await convertRecordBatch(batch, schema, { rowMode: 'array' })).to.deep.equal(expected);
+    expect(await convertRecordBatch(batch, schema, { rowMode: 'object' })).to.deep.equal(
+      expected.map(([orderkey, linenumber, quantity, comment, shipdate]) => ({
+        orderkey,
+        linenumber,
+        quantity,
+        comment,
+        shipdate,
+      })),
+    );
+  });
+
+  it('parses STRING values sent for STRUCT, ARRAY and MAP columns as JSON', async () => {
+    // Catches the string reader skipping the Thrift-type conversion of complex types.
+    const strings = (values: Array<string>) => vectorFromArray(values, new Utf8()).data[0];
+    const batch = new RecordBatch({
+      struct: strings(['{"a":1}', 'not json']),
+      array: strings(['[1,2]', 'not json']),
+      map: strings(['{"k":"v"}', 'not json']),
+    });
+    const schema = createThriftSchema([
+      ['struct', TTypeId.STRUCT_TYPE],
+      ['array', TTypeId.ARRAY_TYPE],
+      ['map', TTypeId.MAP_TYPE],
+    ]);
+    expect(await convertRecordBatch(batch, schema)).to.deep.equal([
+      { struct: { a: 1 }, array: [1, 2], map: { k: 'v' } },
+      { struct: {}, array: [], map: {} },
+    ]);
   });
 });
