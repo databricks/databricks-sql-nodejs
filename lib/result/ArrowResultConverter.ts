@@ -180,8 +180,9 @@ function formatDayTimeFromTotal(totalNanos: bigint): string {
  * precision-preserving path so high-precision DECIMALs survive the round-trip
  * instead of being flattened to an IEEE-754 double.
  * Arrow's `bigNumToBigInt` returns a decimal string for Decimal128 despite its `bigint` typing; normalize first.
+ * A `number` input must be a safe integer, so `BigInt(value)` is exact.
  */
-export function bigNumDecimalToString(value: bigint | string, scale: number): string {
+export function bigNumDecimalToString(value: bigint | string | number, scale: number): string {
   const unscaled = BigInt(value);
   if (scale <= 0) {
     return unscaled.toString();
@@ -195,21 +196,34 @@ export function bigNumDecimalToString(value: bigint | string, scale: number): st
 }
 
 /**
- * Returns the unscaled value of an Arrow Decimal128 as a number.
+ * Returns the unscaled value of the Decimal128 stored at `words[offset..offset + 3]`
+ * as a number, or `undefined` when it is not a safe integer.
  *
  * Decimal128 is four little-endian 32-bit words. If words 2–3 are pure sign
  * extension of word 1, the unscaled value fits in an int64, and we return it
- * directly when it's a safe integer; otherwise fall back to `bigNumToBigInt`.
+ * directly when it's a safe integer.
+ */
+function decimal128ToSafeInteger(words: Uint32Array, offset: number): number | undefined {
+  const high = words[offset + 1] | 0;
+  const signExtension = high < 0 ? 0xffffffff : 0;
+  if (words[offset + 2] === signExtension && words[offset + 3] === signExtension) {
+    const unscaled = high * 0x100000000 + words[offset];
+    if (Number.isSafeInteger(unscaled)) {
+      return unscaled;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Returns the unscaled value of an Arrow Decimal128 as a number, falling back
+ * to `bigNumToBigInt` when it is not a safe integer.
  */
 function decimalToNumber(value: Uint32Array & Parameters<typeof bigNumToBigInt>[0]): number {
   if (value.length === 4) {
-    const high = value[1] | 0;
-    const signExtension = high < 0 ? 0xffffffff : 0;
-    if (value[2] === signExtension && value[3] === signExtension) {
-      const unscaled = high * 0x100000000 + value[0];
-      if (Number.isSafeInteger(unscaled)) {
-        return unscaled;
-      }
+    const unscaled = decimal128ToSafeInteger(value, 0);
+    if (unscaled !== undefined) {
+      return unscaled;
     }
   }
   return Number(bigNumToBigInt(value));
@@ -395,9 +409,10 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       const table = new Table(batch);
       return this.getObjectRows(table.schema, table.toArray().slice(0, rowCount));
     }
-    const vectors = this.schema.map((column, index) => batch.getChildAt(index));
     const keys = arrayRows ? names.map((name, index) => index) : names;
-    const converters = this.schema.map((column, index) => {
+    const readers = this.schema.map((column, index) => {
+      const vector = batch.getChildAt(index);
+      const valueType = fields[index]?.type;
       const convert = this.getArrowValueConverter(fields[index]);
       const descriptor = column.typeDesc.types[0]?.primitiveEntry;
       const thriftType =
@@ -405,14 +420,34 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         (descriptor?.type === TTypeId.DECIMAL_TYPE || descriptor?.type === TTypeId.BIGINT_TYPE)
           ? undefined
           : descriptor;
-      return (value: any) => (value === null ? null : convertThriftValue(thriftType, convert(value)));
+      const convertCell = (value: any) => (value === null ? null : convertThriftValue(thriftType, convert(value)));
+      if (vector && DataType.isDecimal(valueType) && valueType.bitWidth === 128) {
+        // Read safe-integer cells straight from the column's 32-bit words instead of
+        // allocating a BigNum wrapper per cell through `vector.get`; others use `convertCell`.
+        const words: Uint32Array = vector.data[0].values;
+        const { scale } = valueType;
+        const divisor = 10 ** scale;
+        return (rowIndex: number) => {
+          if (!vector.isValid(rowIndex)) {
+            return null;
+          }
+          const unscaled = decimal128ToSafeInteger(words, 4 * rowIndex);
+          if (unscaled === undefined) {
+            return convertCell(vector.get(rowIndex));
+          }
+          return convertThriftValue(
+            thriftType,
+            this.preserveBigNumericPrecision ? bigNumDecimalToString(unscaled, scale) : unscaled / divisor,
+          );
+        };
+      }
+      return (rowIndex: number) => convertCell(vector?.get(rowIndex) ?? null);
     });
     const rows: Array<any> = new Array(rowCount);
     for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
       const row: any = arrayRows ? [] : {};
       for (let columnIndex = 0; columnIndex < names.length; columnIndex += 1) {
-        const value = converters[columnIndex](vectors[columnIndex]?.get(rowIndex) ?? null);
-        row[keys[columnIndex]] = value;
+        row[keys[columnIndex]] = readers[columnIndex](rowIndex);
       }
       rows[rowIndex] = row;
     }

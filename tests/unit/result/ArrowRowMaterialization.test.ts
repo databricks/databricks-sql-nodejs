@@ -103,8 +103,12 @@ describe('Arrow row materialization', () => {
           (converter as any).getRows(batch, values.length),
           columns[0].expected.map((amount) => (rowMode === 'array' ? [amount] : { amount })),
         );
-        // The stubbed values must be the ones converted, or the byteLength checks prove nothing.
-        sinon.assert.callCount(get, values.length);
+        // Safe rows are read from the column words; only the non-safe rows reach `vector.get`
+        // and its BigInt fallback.
+        deepStrictEqual(
+          get.args.map(([index]) => index),
+          unsafe.map((value, index) => safe.length + index),
+        );
         byteLengthReads.slice(0, safe.length).forEach((read) => sinon.assert.notCalled(read));
         byteLengthReads.slice(safe.length).forEach((read) => sinon.assert.called(read));
       } finally {
@@ -175,6 +179,8 @@ describe('Arrow row materialization', () => {
           deepStrictEqual(await converter.fetchNext({ limit: 100 }), expected);
           const batch = arrow.tableFromIPC(ipc(modeColumns)).batches[0];
           deepStrictEqual((converter as any).getRows(batch.slice(3, 15), 8), expected.slice(3, 11));
+          // Validity bitmap offset 20 is not byte-aligned; row 21 must still read as null.
+          deepStrictEqual((converter as any).getRows(batch.slice(20, 22), 2), expected.slice(20, 22));
           const legacyRows = (converter as any).getObjectRows(batch.schema, batch.toArray());
           deepStrictEqual(
             rowMode === 'array'
