@@ -6,7 +6,7 @@
 
 - Kernel backend: support Volume `PUT`, `GET` and `REMOVE` when `stagingAllowedLocalPath` is set.
 
-- Thrift CloudFetch: read uncompressed result files into Arrow record batches while they download, so the first rows are returned before the whole file has arrived. A download that fails mid-file is retried and continues where it stopped, and `retriesTimeout` bounds the whole download. LZ4-compressed results are still downloaded in full before they are decoded.
+- Thrift CloudFetch: read uncompressed result files into Arrow record batches while they download, so the first rows are returned before the whole file has arrived. A download that fails mid-file is retried and continues where it stopped, `retriesTimeout` bounds the whole download, and closing or cancelling the operation aborts the downloads still in progress. LZ4-compressed results are still downloaded in full before they are decoded.
 
 ## 3.2.0
 

@@ -1,6 +1,5 @@
-import fetch, { RequestInfo, RequestInit, Request, Response } from 'node-fetch';
-import { once } from 'events';
-import { Readable } from 'stream';
+import fetch, { FetchError, RequestInfo, RequestInit, Request, Response } from 'node-fetch';
+import { finished, Readable } from 'stream';
 import { TGetResultSetMetadataResp, TRowSet, TSparkArrowResultLink } from '../../thrift/TCLIService_types';
 import HiveDriverError from '../errors/HiveDriverError';
 import RetryError, { RetryErrorCode } from '../errors/RetryError';
@@ -22,12 +21,21 @@ type SettledDownload = { ok: true; batch: ArrowBatch } | { ok: false; error: unk
 // Largest delay `setTimeout` accepts; longer values fire immediately, so they are clamped.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 
+// Wraps a response body error the way `response.buffer()` does, so the retry policy treats it as a network error.
+// Unlike node-fetch, the message leaves out the request URL, which is presigned.
+function toBodyError(error: unknown): unknown {
+  if (error instanceof Error && error.name !== 'AbortError') {
+    return new FetchError(`Invalid response body: ${error.message}`, 'system', error);
+  }
+  return error;
+}
+
 /**
  * An uncompressed result file, passed to the Arrow reader while it downloads. The body is read eagerly into a chunk
  * queue, so a slow reader never stalls the socket and no whole-file buffer is built; chunks are released as they are
  * read. A retried attempt GETs the whole file again and drops the bytes earlier attempts delivered, so the reader sees
- * one continuous stream. A download failure is held and thrown when the reader reaches it; abandoning the iteration
- * (`return()`) aborts the download.
+ * one continuous stream. A download failure is held and thrown when the reader reaches it. `return()`, called when the
+ * operation is closed or cancelled, aborts the download; a later read fails instead of seeing a truncated file.
  */
 class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
   // Aborted when the stream is abandoned, and by the download deadline
@@ -56,6 +64,16 @@ class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
 
   // Queues one attempt's body, skipping the bytes already received; settles when the body ends or fails.
   public async read(body: Readable): Promise<void> {
+    if (this.controller.signal.aborted) {
+      throw this.controller.signal.reason;
+    }
+    // As `response.buffer()` does, fail a body that already failed (e.g. on malformed data that came with the headers)
+    // at once, instead of waiting for an end it never reaches
+    if (body.destroyed && !body.readableEnded) {
+      throw toBodyError(
+        body.errored ?? Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }),
+      );
+    }
     this.markOpened(true);
     let skipBytes = this.receivedBytes;
     const onData = (chunk: Buffer) => {
@@ -69,10 +87,19 @@ class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
     };
     body.on('data', onData);
     try {
-      await once(body, 'end');
+      // `finished` also fails a body that closes before its end
+      await new Promise<void>((resolve, reject) => {
+        const cleanup = finished(body, (error) => {
+          cleanup();
+          if (error) {
+            reject(toBodyError(error));
+          } else {
+            resolve();
+          }
+        });
+      });
     } finally {
-      // As in `readBody`, remove the readers once the body settles, so a pooled TLS socket does not retain the stream.
-      // `once` removes its own listeners.
+      // As in `readBody`, remove the readers once the body settles, so a pooled TLS socket does not retain the stream
       body.removeListener('data', onData);
     }
   }
@@ -104,9 +131,10 @@ class CloudFetchBodyStream implements AsyncIterableIterator<Uint8Array> {
 
   public async return(): Promise<IteratorResult<Uint8Array>> {
     if (!this.done) {
+      const error = new Error('CloudFetch result stream was abandoned');
       this.chunks = [];
-      this.finish();
-      this.controller.abort(new Error('CloudFetch result stream was abandoned'));
+      this.finish({ error });
+      this.controller.abort(error);
     }
     return { done: true, value: undefined };
   }
@@ -133,6 +161,9 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   private pendingLinks: Array<TSparkArrowResultLink> = [];
 
   private downloadTasks: Array<Promise<SettledDownload>> = [];
+
+  // Streamed result files that are still downloading
+  private readonly streams = new Set<CloudFetchBodyStream>();
 
   private chunkIndex: number = 0;
 
@@ -202,6 +233,11 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     return batch;
   }
 
+  // Aborts the streamed result files that are still downloading, when the operation is closed or cancelled
+  public async close() {
+    await Promise.all([...this.streams].map((stream) => stream.return()));
+  }
+
   private logDownloadMetrics(url: string, fileSizeBytes: number, downloadTimeMs: number): void {
     const speedMBps = fileSizeBytes / (1024 * 1024) / (downloadTimeMs / 1000);
     const cleanUrl = url.split('?')[0];
@@ -248,13 +284,20 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     });
     const rowCount = link.rowCount.toNumber(true);
 
-    // A streamed body is returned once its headers arrive; the rest of the download then settles the stream
-    if (stream && (await Promise.race([stream.opened, download.then(() => false)]))) {
+    if (stream) {
+      this.streams.add(stream);
+      const settle = (failure?: { error: unknown }) => {
+        this.streams.delete(stream);
+        stream.finish(failure);
+      };
       download.then(
-        () => stream.finish(),
-        (error) => stream.finish({ error }),
+        () => settle(),
+        (error) => settle({ error }),
       );
-      return { batches: [], rowCount, stream };
+      // A streamed body is returned once its headers arrive; the rest of the download then settles the stream
+      if (await Promise.race([stream.opened, download.then(() => false)])) {
+        return { batches: [], rowCount, stream };
+      }
     }
 
     // `body` is always set when `response.ok` is true and the body was not streamed — `fetch` reads it inside the

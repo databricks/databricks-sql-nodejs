@@ -108,6 +108,9 @@ export default class ThriftOperationBackend implements IOperationBackend {
 
   private resultHandler?: ResultSlicer<any>;
 
+  // Closed with the operation, to abort its streamed result downloads
+  private cloudFetchResultHandler?: CloudFetchResultHandler;
+
   constructor({
     handle,
     directResults,
@@ -356,11 +359,16 @@ export default class ThriftOperationBackend implements IOperationBackend {
       operationHandle: this.operationHandle,
     });
     Status.assert(response.status);
+    // Only once cancelled: after a failed cancel the results can still be read
+    await this.cloudFetchResultHandler?.close();
     return new Status(response.status);
   }
 
   public async close(): Promise<Status> {
     this.context.getLogger().log(LogLevel.debug, `Closing operation with id: ${this.id}`);
+    // Even if the request below fails: results are fetched only once the operation finished, and a finished operation
+    // is closed locally then
+    await this.cloudFetchResultHandler?.close();
     const driver = await this.context.getDriver();
     const response =
       this.closeOperation ??
@@ -395,16 +403,12 @@ export default class ThriftOperationBackend implements IOperationBackend {
           );
           break;
         case TSparkRowSetType.URL_BASED_SET:
-          resultSource = new ArrowResultConverter(
-            this.context,
-            new CloudFetchResultHandler(this.context, this._data, metadata, this.id),
-            metadata,
-            {
-              preserveBigNumericPrecision: this.context.getConfig().preserveBigNumericPrecision ?? false,
-              disableRowMaterialization: this.context.getConfig().disableRowMaterialization ?? false,
-              rowMode: this.rowMode,
-            },
-          );
+          this.cloudFetchResultHandler = new CloudFetchResultHandler(this.context, this._data, metadata, this.id);
+          resultSource = new ArrowResultConverter(this.context, this.cloudFetchResultHandler, metadata, {
+            preserveBigNumericPrecision: this.context.getConfig().preserveBigNumericPrecision ?? false,
+            disableRowMaterialization: this.context.getConfig().disableRowMaterialization ?? false,
+            rowMode: this.rowMode,
+          });
           break;
         // no default
       }
