@@ -1,5 +1,6 @@
-import fetch, { RequestInfo, RequestInit, Request, Response } from 'node-fetch';
+import fetch, { FetchError, RequestInfo, RequestInit, Request, Response } from 'node-fetch';
 import { Readable } from 'stream';
+import { Message } from 'apache-arrow';
 import { TGetResultSetMetadataResp, TRowSet, TSparkArrowResultLink } from '../../thrift/TCLIService_types';
 import HiveDriverError from '../errors/HiveDriverError';
 import RetryError, { RetryErrorCode } from '../errors/RetryError';
@@ -11,15 +12,301 @@ import { LogLevel } from '../contracts/IDBSQLLogger';
 import { safeEmit } from '../telemetry/telemetryUtils';
 
 // A download task is prefetched up to `cloudFetchConcurrentDownloads` ahead of consumption,
-// but only one task is awaited per `fetchNext` call. To keep every in-flight prefetch promise
+// but only one task is consumed at a time. To keep every in-flight prefetch promise
 // "handled" the instant it is created — even if the consumer abandons iteration after an
 // earlier task rejects — we reflect each download's outcome into a value that always resolves.
 // The error is re-thrown only when the task is actually consumed, so observable behavior is
 // unchanged while the unhandled-rejection leak is eliminated.
-type SettledDownload = { ok: true; batch: ArrowBatch } | { ok: false; error: unknown };
+type SettledDownload = { ok: true } | { ok: false; error: unknown };
 
 // Largest delay `setTimeout` accepts; longer values fire immediately, so they are clamped.
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+
+// Arrow IPC messages start with this marker followed by the metadata length; older writers omit the marker.
+const CONTINUATION_MARKER = -1;
+
+/**
+ * One result file. Its download publishes the file's Arrow IPC messages as their bytes arrive (the schema
+ * once, then each record batch), and `next` hands out everything published since the previous call, so the
+ * first rows don't wait for the whole file. A body that isn't streamed is published as one buffer, without a
+ * schema.
+ */
+class CloudFetchFile {
+  public schema?: Buffer;
+
+  // Lets a retried download skip the record batches it already published
+  public publishedCount = 0;
+
+  private published: Array<{ buffer: Buffer; rowCount: number }> = [];
+
+  // Rows of the link's row count not handed out yet; record batches beyond it are dropped
+  private rowsLeft: number;
+
+  private outcome?: SettledDownload;
+
+  private finished = false;
+
+  private onChange?: () => void;
+
+  constructor(rowCount: number, download: (file: CloudFetchFile) => Promise<void>) {
+    this.rowsLeft = rowCount;
+    download(this)
+      .then(
+        (): SettledDownload => ({ ok: true }),
+        (error): SettledDownload => ({ ok: false, error }),
+      )
+      .then((outcome) => {
+        this.outcome = outcome;
+        this.onChange?.();
+      });
+  }
+
+  // True while batches are unread, the download is running, or its error is not thrown yet
+  public get hasMore(): boolean {
+    return !this.finished && (!this.outcome?.ok || (this.published.length > 0 && this.rowsLeft > 0));
+  }
+
+  public publish(buffer: Buffer, rowCount: number) {
+    this.published.push({ buffer, rowCount });
+    this.publishedCount += 1;
+    this.onChange?.();
+  }
+
+  // Waits until something was published or the download settled. Returns `undefined` once the file is
+  // finished; a download error is thrown once, after everything published before it was handed out.
+  public async next(): Promise<ArrowBatch | undefined> {
+    while (!this.finished) {
+      if (this.rowsLeft <= 0) {
+        this.published = [];
+      }
+      if (this.published.length > 0) {
+        const published = this.published.splice(0);
+        const buffers = published.map(({ buffer }) => buffer);
+        const rowCount = Math.min(
+          published.reduce((sum, item) => sum + item.rowCount, 0),
+          this.rowsLeft,
+        );
+        this.rowsLeft -= rowCount;
+        return { batches: this.schema ? [this.schema, ...buffers] : buffers, rowCount };
+      }
+      if (this.outcome) {
+        this.finished = true;
+        if (!this.outcome.ok) {
+          throw this.outcome.error;
+        }
+      } else {
+        // eslint-disable-next-line no-await-in-loop
+        await new Promise<void>((resolve) => {
+          this.onChange = resolve;
+        });
+      }
+    }
+    return undefined;
+  }
+}
+
+// Returns the body length and row count of a schema without dictionaries (the `first` message) or of a
+// record batch (any later one), or `undefined` for anything else
+function decodeMessageMetadata(metadata: Buffer, first: boolean): { bodyLength: number; rowCount: number } | undefined {
+  try {
+    const message = Message.decode(metadata);
+    const { bodyLength } = message;
+    if (Number.isSafeInteger(bodyLength) && bodyLength >= 0) {
+      if (first && message.isSchema() && message.header().dictionaries.size === 0) {
+        return { bodyLength, rowCount: 0 };
+      }
+      if (!first && message.isRecordBatch()) {
+        return { bodyLength, rowCount: message.header().length };
+      }
+    }
+  } catch {
+    // Not a valid message
+  }
+  return undefined;
+}
+
+/**
+ * Splits an uncompressed file body, an Arrow IPC stream, into whole messages as its bytes arrive, copying
+ * each byte once, and publishes them: the schema once, then each record batch with its row count. A retried
+ * download frames the body from its start again and skips what it already published.
+ * A body is published unchanged as one buffer if it doesn't start with a schema, the schema has dictionaries
+ * (each record batch would need their batches) or a message can't be decoded. After the schema, the bytes from
+ * an unexpected message on are published as one buffer of unknown row count.
+ */
+class ArrowMessageFramer {
+  private readonly file: CloudFetchFile;
+
+  // The body from the start of the current message on
+  private chunks: Array<Buffer> = [];
+
+  private bufferedLength = 0;
+
+  private bodyLength = 0;
+
+  // `rest`: buffering the rest of the body; `done`: after the end-of-stream marker
+  private state: 'messages' | 'rest' | 'done' = 'messages';
+
+  // Index of the current message in the body; the schema is 0
+  private messageIndex = 0;
+
+  // Byte length and row count of the current message, once its metadata was read
+  private message?: { length: number; rowCount: number };
+
+  constructor(file: CloudFetchFile) {
+    this.file = file;
+  }
+
+  public push(chunk: Buffer) {
+    this.bodyLength += chunk.length;
+    if (this.state === 'done') {
+      return;
+    }
+    this.chunks.push(chunk);
+    this.bufferedLength += chunk.length;
+
+    while (this.state === 'messages') {
+      this.message = this.message ?? this.readMetadata();
+      if (!this.message || this.bufferedLength < this.message.length) {
+        return;
+      }
+      const { length, rowCount } = this.message;
+      const index = this.messageIndex;
+      this.message = undefined;
+      this.messageIndex += 1;
+      const published = index === 0 ? this.file.schema !== undefined : index <= this.file.publishedCount;
+      if (published) {
+        this.consume(length);
+      } else {
+        const message = Buffer.allocUnsafe(length);
+        this.consume(length, message);
+        if (index === 0) {
+          this.file.schema = message;
+        } else {
+          this.file.publish(message, rowCount);
+        }
+      }
+    }
+  }
+
+  // Publishes what's left when the body ends: an empty or truncated body, or the rest. Returns the body length.
+  public end(): number {
+    if (this.state === 'rest' || (this.state === 'messages' && (this.messageIndex === 0 || this.bufferedLength > 0))) {
+      this.file.publish(Buffer.concat(this.chunks, this.bufferedLength), Infinity);
+    }
+    this.chunks = [];
+    return this.bodyLength;
+  }
+
+  // Reads the current message's length prefix and metadata once they're buffered
+  private readMetadata(): { length: number; rowCount: number } | undefined {
+    if (this.bufferedLength < 4) {
+      return undefined;
+    }
+    let prefixLength = 4;
+    let metadataLength = this.peek(0, 4).readInt32LE(0);
+    if (metadataLength === CONTINUATION_MARKER) {
+      if (this.bufferedLength < 8) {
+        return undefined;
+      }
+      prefixLength = 8;
+      metadataLength = this.peek(4, 4).readInt32LE(0);
+    }
+    if (metadataLength === 0 && this.messageIndex > 0) {
+      this.state = 'done';
+      this.chunks = [];
+      return undefined;
+    }
+    if (metadataLength <= 0) {
+      this.state = 'rest';
+      return undefined;
+    }
+    if (this.bufferedLength < prefixLength + metadataLength) {
+      return undefined;
+    }
+    const metadata = decodeMessageMetadata(this.peek(prefixLength, metadataLength), this.messageIndex === 0);
+    if (!metadata) {
+      this.state = 'rest';
+      return undefined;
+    }
+    return { length: prefixLength + metadataLength + metadata.bodyLength, rowCount: metadata.rowCount };
+  }
+
+  // Returns buffered bytes: a view if they lie in one chunk, otherwise a copy
+  private peek(offset: number, length: number): Buffer {
+    let index = 0;
+    let start = offset;
+    while (start >= this.chunks[index].length) {
+      start -= this.chunks[index].length;
+      index += 1;
+    }
+    if (start + length <= this.chunks[index].length) {
+      return this.chunks[index].subarray(start, start + length);
+    }
+    const bytes = Buffer.allocUnsafe(length);
+    let copied = this.chunks[index].copy(bytes, 0, start);
+    while (copied < length) {
+      index += 1;
+      copied += this.chunks[index].copy(bytes, copied, 0, length - copied);
+    }
+    return bytes;
+  }
+
+  // Removes the first `length` buffered bytes, copying them to `target` if given
+  private consume(length: number, target?: Buffer) {
+    let consumed = 0;
+    while (consumed < length) {
+      const chunk = this.chunks[0];
+      const count = Math.min(chunk.length, length - consumed);
+      target?.set(chunk.subarray(0, count), consumed);
+      consumed += count;
+      if (count === chunk.length) {
+        this.chunks.shift();
+      } else {
+        this.chunks[0] = chunk.subarray(count);
+      }
+    }
+    this.bufferedLength -= length;
+  }
+}
+
+// The error node-fetch's own body reader fails with: an abort error as is, any other stream error as a
+// `FetchError` of type 'system'
+function toBodyError(response: Response, error: Error): Error {
+  return error.name === 'AbortError'
+    ? error
+    : new FetchError(`Invalid response body while trying to fetch ${response.url}: ${error.message}`, 'system', error);
+}
+
+/**
+ * Passes a response body's chunks to `onData` until it ends. Fails like node-fetch's own body reader, also
+ * when the body was destroyed before the read started. Only the listeners added here are removed afterwards
+ * (see `readBody` for why they must not outlive the read).
+ */
+async function streamBody(response: Response, body: Readable, onData: (chunk: Buffer) => void): Promise<void> {
+  // A destroyed body emits no more events
+  if (body.destroyed) {
+    throw toBodyError(
+      response,
+      body.errored ?? Object.assign(new Error('Premature close'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }),
+    );
+  }
+  let onEnd!: () => void;
+  let onError!: (error: Error) => void;
+  const ended = new Promise<void>((resolve, reject) => {
+    onEnd = resolve;
+    onError = (error) => reject(toBodyError(response, error));
+  });
+  body.on('error', onError);
+  body.on('data', onData);
+  body.on('end', onEnd);
+  try {
+    await ended;
+  } finally {
+    body.removeListener('error', onError);
+    body.removeListener('data', onData);
+    body.removeListener('end', onEnd);
+  }
+}
 
 export default class CloudFetchResultHandler implements IResultsProvider<ArrowBatch> {
   private readonly context: IClientContext;
@@ -32,7 +319,10 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
 
   private pendingLinks: Array<TSparkArrowResultLink> = [];
 
-  private downloadTasks: Array<Promise<SettledDownload>> = [];
+  private downloadTasks: Array<CloudFetchFile> = [];
+
+  // The file `fetchNext` hands out batches from
+  private currentFile?: CloudFetchFile;
 
   private chunkIndex: number = 0;
 
@@ -53,49 +343,43 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
   }
 
   public async hasMore() {
-    if (this.pendingLinks.length > 0 || this.downloadTasks.length > 0) {
+    if (this.currentFile?.hasMore || this.pendingLinks.length > 0 || this.downloadTasks.length > 0) {
       return true;
     }
     return this.source.hasMore();
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
-    const data = await this.source.fetchNext(options);
+    // Hand out what the current file published since the last call. Once it's finished, move on to the
+    // next file if there is more
+    const file = this.currentFile;
+    let batch = await file?.next();
+    if (!batch && (!file || (await this.hasMore()))) {
+      const data = await this.source.fetchNext(options);
 
-    data?.resultLinks?.forEach((link) => {
-      this.pendingLinks.push(link);
-    });
+      data?.resultLinks?.forEach((link) => {
+        this.pendingLinks.push(link);
+      });
 
-    const clientConfig = this.context.getConfig();
-    const freeTaskSlotsCount = clientConfig.cloudFetchConcurrentDownloads - this.downloadTasks.length;
+      const clientConfig = this.context.getConfig();
+      const freeTaskSlotsCount = clientConfig.cloudFetchConcurrentDownloads - this.downloadTasks.length;
 
-    if (freeTaskSlotsCount > 0) {
-      const links = this.pendingLinks.splice(0, freeTaskSlotsCount);
-      // Attach success/failure handlers synchronously at creation time. This guarantees a
-      // prefetched download promise can never become an unhandled rejection if the consumer
-      // stops iterating before it is awaited (e.g. because an earlier task threw).
-      const tasks = links.map((link) =>
-        this.downloadLink(link).then(
-          (batch): SettledDownload => ({ ok: true, batch }),
-          (error): SettledDownload => ({ ok: false, error }),
-        ),
-      );
-      this.downloadTasks.push(...tasks);
+      if (freeTaskSlotsCount > 0) {
+        const links = this.pendingLinks.splice(0, freeTaskSlotsCount);
+        this.downloadTasks.push(...links.map((link) => this.startDownload(link)));
+      }
+
+      this.currentFile = this.downloadTasks.shift();
+      batch = await this.currentFile?.next();
     }
 
-    const settled = await this.downloadTasks.shift();
-    if (!settled) {
+    if (!batch) {
       return {
         batches: [],
         rowCount: 0,
       };
     }
 
-    if (!settled.ok) {
-      throw settled.error;
-    }
-
-    const { batch } = settled;
     if (this.isLZ4Compressed) {
       batch.batches = batch.batches.map((buffer) => LZ4()!.decode(buffer));
     }
@@ -123,31 +407,43 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     }
   }
 
-  private async downloadLink(link: TSparkArrowResultLink): Promise<ArrowBatch> {
+  private startDownload(link: TSparkArrowResultLink): CloudFetchFile {
+    return new CloudFetchFile(link.rowCount.toNumber(true), (file) => this.downloadLink(link, file));
+  }
+
+  private async downloadLink(link: TSparkArrowResultLink, file: CloudFetchFile): Promise<void> {
     if (Date.now() >= link.expiryTime.toNumber()) {
       throw new Error('CloudFetch link has expired');
     }
 
     const startTime = Date.now();
-    const { response, body } = await this.fetch(link.fileLink, { headers: link.httpHeaders });
+    const { response, bodyLength } = await this.fetch(link.fileLink, { headers: link.httpHeaders }, file);
     if (!response.ok) {
       throw new Error(`CloudFetch HTTP error ${response.status} ${response.statusText}`);
     }
-    // `body` is always set when `response.ok` is true — `fetch` reads it inside
-    // the retried block on success.
-    const result = body!;
+    // `bodyLength` is always set when `response.ok` is true — `fetch` reads the body
+    // inside the retried block on success.
     const downloadTimeMs = Date.now() - startTime;
 
-    this.logDownloadMetrics(link.fileLink, result.byteLength, downloadTimeMs);
+    this.logDownloadMetrics(link.fileLink, bodyLength!, downloadTimeMs);
 
     // Emit cloudfetch.chunk telemetry event
-    this.emitCloudFetchChunk(this.chunkIndex, downloadTimeMs, result.byteLength);
+    this.emitCloudFetchChunk(this.chunkIndex, downloadTimeMs, bodyLength!);
     this.chunkIndex += 1;
+  }
 
-    return {
-      batches: [result],
-      rowCount: link.rowCount.toNumber(true),
-    };
+  // Reads a successful response body into `file` and returns its byte length. An uncompressed stream body is
+  // published message by message as it arrives; any other body is read whole and published as is.
+  private async readBodyInto(response: Response, file?: CloudFetchFile): Promise<number> {
+    const { body } = response;
+    if (!file || this.isLZ4Compressed || !(body instanceof Readable)) {
+      const buffer = await this.readBody(response);
+      file?.publish(buffer, Infinity);
+      return buffer.byteLength;
+    }
+    const framer = new ArrowMessageFramer(file);
+    await streamBody(response, body, (chunk) => framer.push(chunk));
+    return framer.end();
   }
 
   private async readBody(response: Response): Promise<Buffer> {
@@ -176,7 +472,11 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     }
   }
 
-  private async fetch(url: RequestInfo, init?: RequestInit): Promise<{ response: Response; body?: Buffer }> {
+  private async fetch(
+    url: RequestInfo,
+    init?: RequestInit,
+    file?: CloudFetchFile,
+  ): Promise<{ response: Response; bodyLength?: number }> {
     const connectionProvider = await this.context.getConnectionProvider();
     let requestUrl = url;
     if (typeof requestUrl !== 'string') {
@@ -202,9 +502,11 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     // Read the body inside the retried block. CloudFetch downloads are large
     // GETs against pre-signed cloud-storage URLs that frequently surface
     // `socket hang up` / "Premature close" once the stream is mid-transfer.
-    // Pulling `buffer()` in here lets the retry policy treat those
-    // body-stream failures the same as connect-time failures.
-    let downloaded: Buffer | undefined;
+    // Reading the body in here lets the retry policy treat those
+    // body-stream failures the same as connect-time failures. A retried
+    // attempt reads the body from its start again, and `file` skips what an
+    // earlier attempt already published.
+    let bodyLength: number | undefined;
     let result: { request: Request; response: Response };
     try {
       const download = retryPolicy.invokeWithRetry(async () => {
@@ -213,7 +515,7 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
         if (timeoutError) {
           throw timeoutError;
         }
-        downloaded = undefined;
+        bodyLength = undefined;
         const request = new Request(url, {
           ...requestConfig,
           signal: controller?.signal as unknown as RequestInit['signal'],
@@ -221,7 +523,7 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
         try {
           const response = await fetch(request);
           if (response.ok) {
-            downloaded = await this.readBody(response);
+            bodyLength = await this.readBodyInto(response, file);
           } else {
             lastFailure = { request, response };
           }
@@ -258,10 +560,10 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
     // that hand back a pre-baked Response without invoking the operation
     // callback). In production the body is always read inside the retried
     // block above, so this path is a no-op.
-    if (downloaded === undefined && result.response.ok) {
-      downloaded = await this.readBody(result.response);
+    if (bodyLength === undefined && result.response.ok) {
+      bodyLength = await this.readBodyInto(result.response, file);
     }
-    return { response: result.response, body: downloaded };
+    return { response: result.response, bodyLength };
   }
 
   /**

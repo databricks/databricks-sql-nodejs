@@ -242,12 +242,16 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
   // Remaining rows in current Arrow batch (not the record batch!)
   private remainingRows: number = 0;
 
-  // This is the next (!!) record batch to be read. It is unset only in two cases:
-  // - prior to the first call to `fetchNext`
-  // - when no more data available
-  // This field is primarily used by a `hasMore`, so it can tell if next `fetchNext` will
-  // actually return a non-empty result
+  // This is the next (!!) record batch to be read, once it was read ahead. This field is
+  // primarily used by a `hasMore`, so it can tell if next `fetchNext` will actually return
+  // a non-empty result
   private prefetchedRecordBatch?: RecordBatch<TypeMap>;
+
+  // Options of the last `fetchNext` call, used by `hasMore` to read ahead
+  private fetchOptions?: ResultsProviderFetchNextOptions;
+
+  // Error of a read-ahead done by `hasMore`, thrown by the next `fetchNext`
+  private prefetchFailure?: { error: unknown };
 
   // Only the column `schema` is consumed here. Typed as the minimal shape
   // (not the full Thrift `TGetResultSetMetadataResp`) so both the Thrift
@@ -279,7 +283,17 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
     if (this.schema.length === 0) {
       return false;
     }
-    if (this.prefetchedRecordBatch) {
+    // It's not possible to know if iterator has more items until trying to get the next item.
+    // So once `fetchNext` was called, read one batch ahead here and keep it for the next
+    // `fetchNext`. A failure is kept for that call too, so it throws there rather than here
+    if (this.fetchOptions && !this.prefetchFailure) {
+      try {
+        await this.prefetch(this.fetchOptions);
+      } catch (error) {
+        this.prefetchFailure = { error };
+      }
+    }
+    if (this.prefetchedRecordBatch || this.prefetchFailure) {
       return true;
     }
     return this.source.hasMore();
@@ -290,14 +304,15 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       return [];
     }
 
-    // It's not possible to know if iterator has more items until trying to get the next item.
-    // So each time we read one batch ahead and store it, but process the batch prefetched on
-    // a previous `fetchNext` call. Because we actually already have the next item - it's easy
-    // to tell if the subsequent `fetchNext` will be able to read anything, and `hasMore` logic
-    // becomes trivial
+    this.fetchOptions = options;
+    if (this.prefetchFailure) {
+      const { error } = this.prefetchFailure;
+      this.prefetchFailure = undefined;
+      throw error;
+    }
 
-    // This prefetch handles a first call to `fetchNext`, when all the internal fields are not initialized yet.
-    // On subsequent calls to `fetchNext` it will do nothing
+    // Use the batch read ahead by `hasMore`, or read one now. The batch after it is only read
+    // by the next call (or `hasMore`), so returning these rows never waits for more data
     await this.prefetch(options);
 
     if (this.prefetchedRecordBatch) {
@@ -321,9 +336,6 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       if (this.remainingRows === 0) {
         this.recordBatchReader = undefined;
       }
-
-      // Prefetch the next record batch
-      await this.prefetch(options);
 
       return result;
     }

@@ -4,6 +4,7 @@ import path from 'path';
 import { Table, tableFromArrays, tableToIPC, RecordBatch, TypeMap, Decimal, vectorFromArray, util } from 'apache-arrow';
 import ArrowResultConverter, { bigNumDecimalToString } from '../../../lib/result/ArrowResultConverter';
 import { ArrowBatch } from '../../../lib/result/utils';
+import IResultsProvider from '../../../lib/result/IResultsProvider';
 import ResultsProviderStub from '../.stubs/ResultsProviderStub';
 import { TTableSchema, TTypeId } from '../../../thrift/TCLIService_types';
 
@@ -84,6 +85,10 @@ function createSampleRecordBatch(start: number, count: number) {
 function createSampleArrowBatch<T extends TypeMap>(...recordBatches: RecordBatch<T>[]) {
   const table = new Table(recordBatches);
   return Buffer.from(tableToIPC(table));
+}
+
+function idRows(start: number, count: number) {
+  return Array.from({ length: count }, (unused, index) => ({ id: start + index }));
 }
 
 describe('ArrowResultConverter', () => {
@@ -245,6 +250,75 @@ describe('ArrowResultConverter', () => {
     const rows3 = await result.fetchNext({ limit: 10000 });
     expect(rows3).to.deep.equal([null, null]);
     expect(await result.hasMore()).to.be.false;
+  });
+
+  describe('reading ahead', () => {
+    // A source handing out `items` in order; an item is pulled only when `fetchNext` is called
+    function createSource(items: Array<() => Promise<ArrowBatch>>): IResultsProvider<ArrowBatch> {
+      return {
+        hasMore: async () => items.length > 0,
+        fetchNext: () => items.shift()!(),
+      };
+    }
+
+    it('returns a record batch without waiting for the next one, which hasMore reads', async () => {
+      let resolveTail!: (item: ArrowBatch) => void;
+      const tail = new Promise<ArrowBatch>((resolve) => {
+        resolveTail = resolve;
+      });
+      const source = createSource([
+        async () => ({ batches: [createSampleArrowBatch(createSampleRecordBatch(10, 5))], rowCount: 5 }),
+        () => tail,
+      ]);
+      const result = new ArrowResultConverter(new ClientContextStub(), source, {
+        schema: createSampleThriftSchema('id'),
+      });
+
+      expect(await result.fetchNext({ limit: 10000 })).to.deep.equal(idRows(10, 5));
+      const hasMore = result.hasMore();
+      resolveTail({ batches: [createSampleArrowBatch(createSampleRecordBatch(20, 0))], rowCount: 0 });
+      expect(await hasMore).to.be.false;
+    });
+
+    it('stops at the row count without reading another batch', async () => {
+      const source = createSource([
+        async () => ({
+          batches: [createSampleArrowBatch(createSampleRecordBatch(10, 5), createSampleRecordBatch(20, 5))],
+          rowCount: 5,
+        }),
+      ]);
+      const result = new ArrowResultConverter(new ClientContextStub(), source, {
+        schema: createSampleThriftSchema('id'),
+      });
+
+      expect(await result.fetchNext({ limit: 10000 })).to.deep.equal(idRows(10, 5));
+      expect(await result.hasMore()).to.be.false;
+    });
+
+    it('throws an error of reading ahead from the next fetchNext', async () => {
+      const error = new Error('download failed');
+      const source = createSource([
+        async () => ({ batches: [createSampleArrowBatch(createSampleRecordBatch(10, 5))], rowCount: 5 }),
+        async () => {
+          throw error;
+        },
+      ]);
+      const result = new ArrowResultConverter(new ClientContextStub(), source, {
+        schema: createSampleThriftSchema('id'),
+      });
+
+      expect(await result.fetchNext({ limit: 10000 })).to.deep.equal(idRows(10, 5));
+      expect(await result.hasMore()).to.be.true;
+      expect(await result.hasMore()).to.be.true;
+      let thrown: unknown;
+      try {
+        await result.fetchNext({ limit: 10000 });
+      } catch (e) {
+        thrown = e;
+      }
+      expect(thrown).to.equal(error);
+      expect(await result.hasMore()).to.be.false;
+    });
   });
 
   function bigintThriftSchema(columnName: string): TTableSchema {
