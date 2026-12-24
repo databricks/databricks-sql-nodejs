@@ -300,9 +300,14 @@ describe('FeatureFlagCache', () => {
       cache.releaseContext(host);
       cache.releaseContext(host);
 
-      // Context should be removed
-      const enabled = await cache.getBoolean(host, 'flag');
-      expect(enabled).to.be.false; // No context, returns false
+      // Fresh flags outlive the last release, so a later client skips the GET
+      expect(await cache.getBoolean(host, 'flag')).to.be.true;
+      const next = new FeatureFlagCache(context);
+      const nextFetchStub = sinon.stub(next as any, 'fetchFeatureFlags').rejects(new Error('unexpected fetch'));
+      next.getOrCreateContext(host);
+      expect(await next.getBoolean(host, 'flag')).to.be.true;
+      expect(fetchStub.calledOnce).to.be.true;
+      expect(nextFetchStub.called).to.be.false;
 
       fetchStub.restore();
     });
@@ -327,6 +332,64 @@ describe('FeatureFlagCache', () => {
       expect(enabled2).to.be.false;
 
       fetchStub.restore();
+    });
+  });
+
+  describe('idle retention after the last release', () => {
+    const host = 'test-host.databricks.com';
+    const sharedContexts = (FeatureFlagCache as any).sharedContexts as Map<string, unknown>;
+    const flagsResponse = (value: string) =>
+      new Response(JSON.stringify({ flags: [{ name: 'flag', value }], ttl_seconds: 60 }));
+
+    it('refetches a retained context once its TTL expires', async () => {
+      const cache = new FeatureFlagCache(new ClientContextStub());
+      const fetchStub = sinon.stub(cache as any, 'fetchWithRetry');
+      fetchStub.onFirstCall().resolves(flagsResponse('true'));
+      fetchStub.onSecondCall().resolves(flagsResponse('false'));
+
+      cache.getOrCreateContext(host);
+      expect(await cache.getBoolean(host, 'flag')).to.be.true;
+      cache.releaseContext(host);
+
+      clock.tick(60001);
+      cache.getOrCreateContext(host);
+      expect(await cache.getBoolean(host, 'flag', true)).to.be.false;
+      expect(fetchStub.calledTwice).to.be.true;
+    });
+
+    const unusableFetches: Record<string, () => Promise<Response>> = {
+      failed: () => Promise.reject(new Error('offline')),
+      'returned no flags': () => Promise.resolve(new Response(JSON.stringify({ flags: [] }))),
+    };
+    for (const [outcome, fetchResult] of Object.entries(unusableFetches)) {
+      it(`drops a context whose fetch ${outcome}`, async () => {
+        const cache = new FeatureFlagCache(new ClientContextStub());
+        const fetchStub = sinon.stub(cache as any, 'fetchWithRetry').callsFake(fetchResult);
+
+        cache.getOrCreateContext(host);
+        expect(await cache.getBoolean(host, 'flag', true)).to.be.true;
+        cache.releaseContext(host);
+        expect(sharedContexts.size).to.equal(0);
+
+        cache.getOrCreateContext(host);
+        await cache.getBoolean(host, 'flag');
+        expect(fetchStub.calledTwice).to.be.true;
+      });
+    }
+
+    it('prunes expired idle contexts when any workspace acquires', async () => {
+      const first = new FeatureFlagCache(new ClientContextStub({ customHeaders: { 'x-databricks-org-id': '1' } }));
+      const other = new FeatureFlagCache(new ClientContextStub({ customHeaders: { 'x-databricks-org-id': '2' } }));
+      sinon.stub(first as any, 'fetchFeatureFlags').resolves(new Map([['flag', 'true']]));
+
+      const ctx = first.getOrCreateContext(host);
+      await first.getBoolean(host, 'flag');
+      first.releaseContext(host);
+      expect(sharedContexts.has('workspace:1')).to.be.true;
+
+      clock.tick(ctx.cacheDuration + 1);
+      other.getOrCreateContext(host);
+      expect([...sharedContexts.keys()]).to.deep.equal(['workspace:2']);
     });
   });
 
