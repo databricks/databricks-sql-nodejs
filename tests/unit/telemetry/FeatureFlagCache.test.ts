@@ -391,6 +391,21 @@ describe('FeatureFlagCache', () => {
       other.getOrCreateContext(host);
       expect([...sharedContexts.keys()]).to.deep.equal(['workspace:2']);
     });
+
+    it('keeps a held context after an extra release', async () => {
+      const cache = new FeatureFlagCache(new ClientContextStub());
+      sinon.stub(cache as any, 'fetchFeatureFlags').resolves(new Map([['flag', 'true']]));
+
+      const ctx = cache.getOrCreateContext(host);
+      await cache.getBoolean(host, 'flag');
+      cache.releaseContext(host);
+      cache.releaseContext(host);
+      expect(ctx.refCount).to.equal(0);
+
+      cache.getOrCreateContext(host);
+      clock.tick(ctx.cacheDuration + 1);
+      expect(cache.getOrCreateContext(host)).to.equal(ctx);
+    });
   });
 
   describe('customHeaders propagation (SPOG)', () => {

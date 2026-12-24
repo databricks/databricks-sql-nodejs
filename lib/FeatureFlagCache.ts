@@ -96,7 +96,7 @@ export default class FeatureFlagCache {
     const key = this.cacheKey(host);
     const ctx = this.contexts.get(key);
     if (ctx) {
-      ctx.refCount -= 1;
+      ctx.refCount = Math.max(0, ctx.refCount - 1);
       this.pruneIdle();
     }
   }
