@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import { Data, DataType, RecordBatch, Schema, Struct, TypeMap, makeData } from 'apache-arrow';
+import HiveDriverError from '../errors/HiveDriverError';
 
 /**
  * One column (or child) of a `KernelColumnarBatch`: the fields of an Arrow C
@@ -90,6 +91,13 @@ function toData(type: DataType, array: KernelColumnarArray): Data {
  * sees the same structure as on the IPC path.
  */
 export function toRecordBatch(schema: Schema<TypeMap>, batch: KernelColumnarBatch): RecordBatch<TypeMap> {
+  // Column `i` is rebuilt as field `i`, so a count mismatch would otherwise
+  // surface as an opaque TypeError or as values decoded against the wrong field.
+  if (batch.columns.length !== schema.fields.length) {
+    throw new HiveDriverError(
+      `kernel result: columnar batch has ${batch.columns.length} columns but the result schema has ${schema.fields.length}`,
+    );
+  }
   const children = schema.fields.map((field, index) => toData(field.type, batch.columns[index]));
   return new RecordBatch(schema, makeData({ type: new Struct(schema.fields), length: batch.numRows, children }));
 }

@@ -49,6 +49,7 @@ import {
   toRecordBatch,
 } from '../../../lib/kernel/KernelColumnarBatch';
 import { DURATION_UNIT_METADATA_KEY } from '../../../lib/kernel/KernelArrowIpcDurationFix';
+import HiveDriverError from '../../../lib/errors/HiveDriverError';
 import { RowMode } from '../../../lib/contracts/IDBSQLSession';
 import ClientContextStub from '../.stubs/ClientContextStub';
 
@@ -342,6 +343,22 @@ describe('KernelColumnarBatch', () => {
     // Offset 3 is not byte-aligned in the bitmaps, and the parent offset of the
     // List, Struct and Map columns must reach their children.
     await expectIpcParity(typedIpc, typedIpc, ROWS, 3);
+  });
+
+  it('rejects a batch whose column count differs from the schema, naming both counts', async () => {
+    const { numRows, columns } = toColumnarBatch(decode(duplicateIpc));
+    for (const mismatched of [columns.slice(0, -1), [...columns, columns[0]]]) {
+      const statement = new ColumnarStatementStub(duplicateIpc, [{ numRows, columns: mismatched }]);
+      // eslint-disable-next-line no-await-in-loop
+      const error = await fetchRows(statement, OPTION_SETS[0]).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      expect(error).to.be.instanceOf(HiveDriverError);
+      expect((error as Error).message).to.equal(
+        `kernel result: columnar batch has ${mismatched.length} columns but the result schema has 3`,
+      );
+    }
   });
 
   it('rebuilds batches over the native buffers without copying them', () => {
