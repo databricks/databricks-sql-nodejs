@@ -24,6 +24,8 @@ import DBSQLSession from '../../../lib/DBSQLSession';
 import DBSQLOperation from '../../../lib/DBSQLOperation';
 import asyncDisposable from '../../../lib/asyncDisposable';
 import { KernelNativeBinding, KernelConnection, KernelStatement } from '../../../lib/kernel/KernelNativeLoader';
+import { KernelColumnarBatch } from '../../../lib/kernel/KernelColumnarBatch';
+import ArrowResultConverter from '../../../lib/result/ArrowResultConverter';
 import IClientContext, { ClientConfig } from '../../../lib/contracts/IClientContext';
 import { CrossReferenceRequest, PrimaryKeysRequest } from '../../../lib/contracts/IDBSQLSession';
 import IDBSQLLogger, { LogLevel } from '../../../lib/contracts/IDBSQLLogger';
@@ -50,7 +52,7 @@ class FakeNativeStatement implements KernelStatement {
 
   public readonly isVolumeOperation = false;
 
-  public async fetchNextBatch() {
+  public async fetchNextBatch(): Promise<{ ipcBytes: Buffer } | null> {
     return null;
   }
 
@@ -109,6 +111,69 @@ interface KernelRichStatusValues {
   displayMessage: string | null;
   diagnosticInfo: string | null;
   errorDetailsJson: string | null;
+}
+
+const int32Ipc = (values: number[]) =>
+  Buffer.from(tableToIPC(tableFromArrays({ x: Int32Array.from(values) }), 'stream'));
+
+/**
+ * Result handle serving Int32 batches of column `x`: as IPC bytes from
+ * `fetchNextBatch()` and, when `columnar`, as Arrow arrays from
+ * `fetchNextColumnarBatch()`. Counts the calls to each; the fetch numbered
+ * `failAt` (1-based, either method) rejects with `error` instead.
+ */
+class FakeBatchStatement extends FakeNativeStatement {
+  public readonly fetches = { ipc: 0, columnar: 0 };
+
+  public fetchNextColumnarBatch?: () => Promise<KernelColumnarBatch | null>;
+
+  private readonly batches: number[][];
+
+  constructor(
+    batches: number[][],
+    private readonly options: { columnar?: boolean; failAt?: number; error?: Error; onFetch?: () => void } = {},
+  ) {
+    super();
+    this.batches = [...batches];
+    if (options.columnar) {
+      this.fetchNextColumnarBatch = async () => {
+        this.fetches.columnar += 1;
+        const values = this.next();
+        return values === null
+          ? null
+          : {
+              numRows: values.length,
+              columns: [
+                {
+                  length: values.length,
+                  offset: 0,
+                  nullCount: 0,
+                  buffers: [null, Buffer.from(Int32Array.from(values).buffer)],
+                  children: [],
+                },
+              ],
+            };
+      };
+    }
+  }
+
+  public schema() {
+    return { ipcBytes: int32Ipc([]) };
+  }
+
+  public async fetchNextBatch() {
+    this.fetches.ipc += 1;
+    const values = this.next();
+    return values === null ? null : { ipcBytes: int32Ipc(values) };
+  }
+
+  private next(): number[] | null {
+    this.options.onFetch?.();
+    if (this.fetches.ipc + this.fetches.columnar === this.options.failAt) {
+      throw this.options.error;
+    }
+    return this.batches.shift() ?? null;
+  }
 }
 
 /**
@@ -1615,6 +1680,129 @@ describe('KernelOperationBackend — async (submitStatement) path', () => {
     expect(err.message).to.equal('HTTP 500: Internal Server Error');
     expect(err.kernelMetadata?.httpStatus).to.equal(500);
     expect(stmt.closed, 'the wedged statement is closed').to.equal(true);
+  });
+
+  it('fetches batches with fetchNextColumnarBatch() only when the result handle has it', async () => {
+    for (const columnar of [false, true]) {
+      const handle = new FakeBatchStatement([[1, 2], [3]], { columnar });
+      const op = new DBSQLOperation({
+        backend: makeAsyncOp(new FakeAsyncStatement('Succeeded', handle)),
+        context: makeContext(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      expect(await op.fetchAll(), `columnar=${columnar}`).to.deep.equal([{ x: 1 }, { x: 2 }, { x: 3 }]);
+      // Two batches, then the end-of-stream fetch.
+      expect(handle.fetches, `columnar=${columnar}`).to.deep.equal(
+        columnar ? { ipc: 0, columnar: 3 } : { ipc: 3, columnar: 0 },
+      );
+    }
+  });
+
+  it('surfaces a failed columnar fetch from the same call, as the same error, as a failed IPC fetch', async () => {
+    const envelope = `__databricks_error__:${JSON.stringify({
+      code: 'Internal',
+      httpStatus: 500,
+      message: 'HTTP 500: Internal Server Error',
+    })}`;
+    // Records each facade call's result until the first one that throws.
+    const trace = async (columnar: boolean, failAt: number) => {
+      const handle = new FakeBatchStatement([[1, 2], [3, 4], [5]], { columnar, failAt, error: new Error(envelope) });
+      const stmt = new FakeAsyncStatement('Succeeded', handle);
+      const op = new DBSQLOperation({ backend: makeAsyncOp(stmt), context: makeContext() });
+      const steps: unknown[] = [];
+      const step = async (name: string, call: () => Promise<unknown>) => {
+        try {
+          steps.push([name, await call()]);
+          return true;
+        } catch (err) {
+          steps.push([name, (err as Error).constructor.name, (err as Error).message]);
+          return false;
+        }
+      };
+      for (let i = 0; i < 4; i += 1) {
+        // eslint-disable-next-line no-await-in-loop
+        if (!(await step('hasMoreRows', () => op.hasMoreRows()))) break;
+        // eslint-disable-next-line no-await-in-loop
+        if (!(await step('fetchChunk', () => op.fetchChunk({ maxRows: 2 })))) break;
+      }
+      return { steps, closed: stmt.closed };
+    };
+    // Batch k = 4 is the end-of-stream fetch.
+    for (const failAt of [1, 2, 3, 4]) {
+      // eslint-disable-next-line no-await-in-loop
+      const ipc = await trace(false, failAt);
+      const failure = ipc.steps[ipc.steps.length - 1] as unknown[];
+      expect(failure.slice(1), `IPC failAt=${failAt}`).to.deep.equal([
+        'HiveDriverError',
+        'HTTP 500: Internal Server Error',
+      ]);
+      // eslint-disable-next-line no-await-in-loop
+      expect(await trace(true, failAt), `failAt=${failAt}`).to.deep.equal(ipc);
+    }
+  });
+
+  describe('columnar fetch overlap with row building', () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const converterPrototype = ArrowResultConverter.prototype as any;
+
+    afterEach(() => sinon.restore());
+
+    it('fetches the next columnar batch before building the rows of the current one', async () => {
+      const getRows = sinon.spy(converterPrototype, 'getRows');
+      for (const columnar of [false, true]) {
+        getRows.resetHistory();
+        // How many batches' rows had been built when each fetch was issued.
+        const rowsBuiltAtFetch: number[] = [];
+        const handle = new FakeBatchStatement([[1, 2], [3]], {
+          columnar,
+          onFetch: () => rowsBuiltAtFetch.push(getRows.callCount),
+        });
+        const op = new DBSQLOperation({
+          backend: makeAsyncOp(new FakeAsyncStatement('Succeeded', handle)),
+          context: makeContext(),
+        });
+        // eslint-disable-next-line no-await-in-loop
+        expect(await op.fetchAll(), `columnar=${columnar}`).to.deep.equal([{ x: 1 }, { x: 2 }, { x: 3 }]);
+        // Two batches, then the end-of-stream fetch. The IPC path still fetches
+        // only after building the rows.
+        expect(rowsBuiltAtFetch, `columnar=${columnar}`).to.deep.equal(columnar ? [0, 0, 1] : [0, 1, 2]);
+      }
+    });
+
+    it('surfaces a row-building error as the IPC path does, leaving no unhandled rejection', async () => {
+      sinon.stub(converterPrototype, 'getRows').throws(new HiveDriverError('row conversion failed'));
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const trace = async (columnar: boolean) => {
+          // The second fetch, issued while the first batch's rows are built on
+          // the columnar path, fails too.
+          const handle = new FakeBatchStatement([[1, 2], [3]], {
+            columnar,
+            failAt: 2,
+            error: new Error('fetch failed'),
+          });
+          const stmt = new FakeAsyncStatement('Succeeded', handle);
+          const op = new DBSQLOperation({ backend: makeAsyncOp(stmt), context: makeContext() });
+          expect(await op.hasMoreRows()).to.equal(true);
+          const error = await op.fetchChunk({ maxRows: 2 }).then(
+            () => null,
+            (err: Error) => [err.constructor.name, err.message],
+          );
+          return { error, closed: stmt.closed, fetches: handle.fetches };
+        };
+        expect(await trace(true)).to.deep.equal({
+          ...(await trace(false)),
+          fetches: { ipc: 0, columnar: 2 },
+        });
+        // Let Node report any rejection left unhandled.
+        await new Promise(setImmediate);
+        expect(unhandled).to.deep.equal([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
   });
 
   // A server-driven terminal state MUST throw OperationStateError (not a plain

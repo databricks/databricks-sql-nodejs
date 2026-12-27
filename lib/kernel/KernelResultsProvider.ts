@@ -12,9 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { Schema, TypeMap } from 'apache-arrow';
 import IResultsProvider, { ResultsProviderFetchNextOptions } from '../result/IResultsProvider';
 import { ArrowBatch } from '../result/utils';
 import { countRowsInIpc, patchIpcBytes } from './KernelArrowIpc';
+import { KernelColumnarBatch, canRebuildBatches, toRecordBatch } from './KernelColumnarBatch';
 
 /**
  * The minimal slice of the napi-binding `Statement` class that we
@@ -24,6 +26,9 @@ import { countRowsInIpc, patchIpcBytes } from './KernelArrowIpc';
  */
 export interface KernelFetchHandle {
   fetchNextBatch(): Promise<{ ipcBytes: Buffer } | null>;
+  // Only on bindings that can return a batch as Arrow arrays. Shares the
+  // result cursor with `fetchNextBatch()`.
+  fetchNextColumnarBatch?(): Promise<KernelColumnarBatch | null>;
 }
 
 /**
@@ -46,19 +51,38 @@ export interface KernelFetchHandle {
  * the converter consumes that as an explicit field rather than
  * deriving it from the batch contents. See the comment in
  * `KernelArrowIpc.ts:decodeIpcBatch` for the cost rationale.
+ *
+ * When the handle has `fetchNextColumnarBatch()` and the caller passes
+ * the result schema, each batch arrives as Arrow arrays instead. It is
+ * rebuilt as a `RecordBatch` over the native buffers
+ * (`KernelColumnarBatch.ts`) and handed to the converter as
+ * `recordBatches`, so no IPC is encoded in the kernel or decoded here.
+ * Prefetching, empty-batch skipping and error propagation are the same
+ * on both paths.
  */
 export default class KernelResultsProvider implements IResultsProvider<ArrowBatch> {
   private readonly statement: KernelFetchHandle;
+
+  // Set when batches are fetched as Arrow arrays: the schema they are
+  // rebuilt against.
+  private readonly columnarSchema?: Schema<TypeMap>;
 
   // Prefetched next batch so `hasMore()` can be answered without an
   // extra round-trip. Set by `prime()` (lazy) and by `fetchNext`.
   private prefetched?: ArrowBatch;
 
-  // Set once the kernel returns `null` from `fetchNextBatch()`.
+  // Set once the kernel returns `null` from a batch fetch.
   private exhausted = false;
 
-  constructor(statement: KernelFetchHandle) {
+  /**
+   * @param schema the result's Arrow schema, as decoded (Duration-patched)
+   *   from `schema()`. Without it, batches are always fetched as IPC bytes.
+   */
+  constructor(statement: KernelFetchHandle, schema?: Schema<TypeMap>) {
     this.statement = statement;
+    if (schema && typeof statement.fetchNextColumnarBatch === 'function' && canRebuildBatches(schema)) {
+      this.columnarSchema = schema;
+    }
   }
 
   public async hasMore(): Promise<boolean> {
@@ -94,29 +118,45 @@ export default class KernelResultsProvider implements IResultsProvider<ArrowBatc
     // chain.
     while (!this.exhausted && this.prefetched === undefined) {
       // eslint-disable-next-line no-await-in-loop
-      const next = await this.statement.fetchNextBatch();
+      const next = await this.fetchBatch();
       if (next === null) {
         this.exhausted = true;
         return;
       }
-      // Patch the raw bytes once: rewrite any Arrow `Duration` field to
-      // `Int64` with a `databricks.arrow.duration_unit` marker, so that
-      // apache-arrow@13 (which predates Duration support) can decode the
-      // stream. The downstream `RecordBatchReader.from` inside
-      // `ArrowResultConverter` sees the same patched buffer. See
-      // `KernelArrowIpcDurationFix.ts`.
-      const ipcBytes = patchIpcBytes(next.ipcBytes);
-      // Row count only — `countRowsInIpc` reads the RecordBatch metadata
-      // headers without materializing vectors (the converter re-decodes
-      // the bytes for the actual values). Avoids a full second Arrow
-      // decode on the fetch hot path.
-      const rowCount = countRowsInIpc(ipcBytes);
       // Skip empty batches — the converter handles them but pre-filtering here
       // avoids a round-trip through the converter's prefetch loop. Continue to
       // find a non-empty batch or hit exhaustion.
-      if (rowCount > 0) {
-        this.prefetched = { batches: [ipcBytes], rowCount };
+      if (next.rowCount > 0) {
+        this.prefetched = next;
       }
     }
+  }
+
+  // Pull one batch from the kernel, or `null` at end of stream.
+  private async fetchBatch(): Promise<ArrowBatch | null> {
+    const { columnarSchema } = this;
+    if (columnarSchema) {
+      const batch = await this.statement.fetchNextColumnarBatch!();
+      if (batch === null) {
+        return null;
+      }
+      return { batches: [], recordBatches: [toRecordBatch(columnarSchema, batch)], rowCount: batch.numRows };
+    }
+    const next = await this.statement.fetchNextBatch();
+    if (next === null) {
+      return null;
+    }
+    // Patch the raw bytes once: rewrite any Arrow `Duration` field to
+    // `Int64` with a `databricks.arrow.duration_unit` marker, so that
+    // apache-arrow@13 (which predates Duration support) can decode the
+    // stream. The downstream `RecordBatchReader.from` inside
+    // `ArrowResultConverter` sees the same patched buffer. See
+    // `KernelArrowIpcDurationFix.ts`.
+    const ipcBytes = patchIpcBytes(next.ipcBytes);
+    // Row count only — `countRowsInIpc` reads the RecordBatch metadata
+    // headers without materializing vectors (the converter re-decodes
+    // the bytes for the actual values). Avoids a full second Arrow
+    // decode on the fetch hot path.
+    return { batches: [ipcBytes], rowCount: countRowsInIpc(ipcBytes) };
   }
 }

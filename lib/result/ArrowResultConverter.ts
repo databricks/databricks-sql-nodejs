@@ -249,6 +249,14 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
   // actually return a non-empty result
   private prefetchedRecordBatch?: RecordBatch<TypeMap>;
 
+  // Whether `recordBatchReader` iterates prebuilt record batches
+  // (`ArrowBatch.recordBatches`) rather than decoding IPC bytes.
+  private readsPrebuiltBatches = false;
+
+  // A `source.hasMore()` call that `fetchNext` issued ahead of `prefetch`;
+  // the next `sourceHasMore()` returns it instead of calling the source again.
+  private pendingSourceHasMore?: Promise<boolean>;
+
   // Only the column `schema` is consumed here. Typed as the minimal shape
   // (not the full Thrift `TGetResultSetMetadataResp`) so both the Thrift
   // operation backend and the kernel backend's neutral `ResultMetadata` —
@@ -282,7 +290,7 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
     if (this.prefetchedRecordBatch) {
       return true;
     }
-    return this.source.hasMore();
+    return this.sourceHasMore();
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
@@ -307,6 +315,18 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // Get table rows, but not more than remaining count. When materialization
       // is disabled, skip `toArray()`/`getRows()` and return dense `null` placeholders.
       const batchRows = Math.min(batch.numRows, this.remainingRows);
+      // Prebuilt record batches need no decoding, so once this is the last one
+      // of its source batch, make the `source.hasMore()` call that `prefetch`
+      // makes below now, before building the rows: a source that fetches
+      // asynchronously (the kernel backend) then fetches the next batch while
+      // they are built. Nothing else runs in between, so the source sees the
+      // same calls in the same order, and a failure surfaces from the same
+      // `prefetch` await.
+      if (this.readsPrebuiltBatches && batchRows === this.remainingRows && !this.pendingSourceHasMore) {
+        this.pendingSourceHasMore = this.source.hasMore();
+        // Nothing awaits it if building the rows throws.
+        this.pendingSourceHasMore.catch(() => {});
+      }
       let result: Array<any>;
       if (this.disableRowMaterialization) {
         result = new Array(batchRows).fill(null);
@@ -342,16 +362,17 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // First, try to fetch next item from source and initialize record batch reader.
       // If source has no more data - exit prematurely
       if (!this.recordBatchReader) {
-        const sourceHasMore = await this.source.hasMore(); // eslint-disable-line no-await-in-loop
+        const sourceHasMore = await this.sourceHasMore(); // eslint-disable-line no-await-in-loop
         if (!sourceHasMore) {
           return;
         }
 
         const arrowBatch = await this.source.fetchNext(options); // eslint-disable-line no-await-in-loop
-        if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
-          const reader = RecordBatchReader.from<TypeMap>(arrowBatch.batches);
+        if ((arrowBatch.recordBatches || arrowBatch.batches.length > 0) && arrowBatch.rowCount > 0) {
+          const reader = arrowBatch.recordBatches ?? RecordBatchReader.from<TypeMap>(arrowBatch.batches);
           this.recordBatchReader = reader[Symbol.iterator]();
           this.remainingRows = arrowBatch.rowCount;
+          this.readsPrebuiltBatches = arrowBatch.recordBatches !== undefined;
         }
       }
 
@@ -370,6 +391,15 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         }
       }
     }
+  }
+
+  private sourceHasMore(): Promise<boolean> {
+    const pending = this.pendingSourceHasMore;
+    if (pending) {
+      this.pendingSourceHasMore = undefined;
+      return pending;
+    }
+    return this.source.hasMore();
   }
 
   private getObjectRows(schema: ArrowSchema, rows: Array<StructRow | MapRow>): Array<any> {

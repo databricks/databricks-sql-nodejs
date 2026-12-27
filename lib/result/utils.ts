@@ -14,6 +14,7 @@ import {
   Date_ as ArrowDate,
   Binary as ArrowBinary,
   DateUnit,
+  RecordBatch,
   RecordBatchWriter,
 } from 'apache-arrow';
 import { TTableSchema, TColumnDesc, TPrimitiveTypeEntry, TTypeId, TColumn } from '../../thrift/TCLIService_types';
@@ -23,6 +24,9 @@ import { LogLevel } from '../contracts/IDBSQLLogger';
 
 export interface ArrowBatch {
   batches: Array<Buffer>;
+  // Already-built record batches. When set, they are read instead of
+  // decoding `batches` (the kernel backend's columnar fetch path).
+  recordBatches?: Array<RecordBatch>;
   rowCount: number;
 }
 

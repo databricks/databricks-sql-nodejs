@@ -17,7 +17,8 @@
  *
  * Combines:
  * - **Fetch pipeline (from kernel-results):**
- *   `napi.Statement.fetchNextBatch()` → `KernelResultsProvider` →
+ *   `napi.Statement.fetchNextBatch()` (or `fetchNextColumnarBatch()` where
+ *   the binding has it) → `KernelResultsProvider` →
  *   `ArrowResultConverter` (Phase 1 + Phase 2; reused unchanged) →
  *   `ResultSlicer` (chunk-size normalisation; reused unchanged). The M0
  *   row shape is byte-identical to the thrift path for every M0
@@ -37,6 +38,7 @@
  */
 
 import { v4 as uuidv4 } from 'uuid';
+import { Schema, TypeMap } from 'apache-arrow';
 import { TTableSchema } from '../../thrift/TCLIService_types';
 import IOperationBackend, { IOperationBackendWaitOptions } from '../contracts/IOperationBackend';
 import { OperationStatus, OperationState } from '../contracts/OperationStatus';
@@ -213,6 +215,10 @@ export default class KernelOperationBackend implements IOperationBackend {
 
   private metadata?: ResultMetadata;
 
+  // The Arrow schema `getResultMetadata()` decoded from `schema()`
+  // (Duration-patched); columnar batches are rebuilt against it.
+  private resultArrowSchema?: Schema<TypeMap>;
+
   private metadataPromise?: Promise<ResultMetadata>;
 
   // Memoised fetch handle: on the async path it is `awaitResult()`'s result
@@ -385,6 +391,7 @@ export default class KernelOperationBackend implements IOperationBackend {
         arrowSchema: patchIpcBytes(arrowSchemaIpc.ipcBytes),
         isStagingOperation: false,
       };
+      this.resultArrowSchema = arrowSchema;
       this.metadata = meta;
       return meta;
     })();
@@ -844,9 +851,10 @@ export default class KernelOperationBackend implements IOperationBackend {
     }
     const metadata = await this.getResultMetadata();
     const handle = await this.getFetchHandle();
-    // KernelResultsProvider consumes only `fetchNextBatch`; both the async result
+    // KernelResultsProvider consumes only `fetchNextBatch`, or
+    // `fetchNextColumnarBatch` where the binding has it; both the async result
     // handle and the blocking statement satisfy that surface.
-    this.resultsProvider = new KernelResultsProvider(handle as unknown as KernelStatement);
+    this.resultsProvider = new KernelResultsProvider(handle as unknown as KernelStatement, this.resultArrowSchema);
     // DECIMAL/BIGINT precision preservation is opt-in via the
     // `preserveBigNumericPrecision` connection option (default off). The kernel
     // always delivers native Arrow Decimal128 / Int64, so when enabled the
