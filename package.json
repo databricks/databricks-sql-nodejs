@@ -61,6 +61,7 @@
     "@typescript-eslint/eslint-plugin": "^5.44.0",
     "@typescript-eslint/parser": "^5.44.0",
     "chai": "^4.3.6",
+    "commander": "^9.3.0",
     "eslint": "^8.57.1",
     "eslint-config-airbnb": "^19.0.4",
     "eslint-config-airbnb-typescript": "^17.0.0",
@@ -79,7 +80,6 @@
   },
   "dependencies": {
     "apache-arrow": "^13.0.0",
-    "commander": "^9.3.0",
     "flatbuffers": "23.5.26",
     "node-fetch": "^2.6.12",
     "node-int64": "^0.4.0",
