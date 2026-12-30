@@ -1,6 +1,8 @@
 import { expect } from 'chai';
 import fs from 'fs';
 import path from 'path';
+import assert from 'assert';
+import sinon from 'sinon';
 import { Table, tableFromArrays, tableToIPC, RecordBatch, TypeMap, Decimal, vectorFromArray, util } from 'apache-arrow';
 import ArrowResultConverter, { bigNumDecimalToString } from '../../../lib/result/ArrowResultConverter';
 import { ArrowBatch } from '../../../lib/result/utils';
@@ -90,17 +92,53 @@ function createSampleArrowBatch<T extends TypeMap>(...recordBatches: RecordBatch
 describe('ArrowResultConverter', () => {
   for (const batches of [[], [sampleArrowSchema], sampleArrowBatch]) {
     it(`rejects a short Arrow result with ${batches.length} buffers`, async () => {
-      const source = new ResultsProviderStub([{ batches, rowCount: 2 }], emptyItem);
+      const source = sinon.spy(
+        new ResultsProviderStub(
+          [
+            { batches, rowCount: 2 },
+            { batches: sampleArrowBatch, rowCount: 1 },
+          ],
+          emptyItem,
+        ),
+      );
       const converter = new ArrowResultConverter(new ClientContextStub(), source, { schema: sampleThriftSchema });
-      try {
-        await converter.fetchNext({ limit: 10000 });
-        expect.fail('Expected an incomplete result to fail');
-      } catch (error) {
-        expect(error).to.be.instanceOf(HiveDriverError);
-        expect((error as Error).message).to.include('Arrow row count mismatch');
-      }
+      const error = await converter.fetchNext({ limit: 10000 }).catch((cause) => cause);
+      expect(error).to.be.instanceOf(HiveDriverError);
+      expect(error.message).to.include('Arrow row count mismatch');
+      const sourceCalls = { fetchNext: source.fetchNext.callCount, hasMore: source.hasMore.callCount };
+      const reads = [
+        () => converter.hasMore(),
+        () => converter.fetchNext({ limit: 10000 }),
+        () => converter.hasMore(),
+        () => converter.fetchNext({ limit: 10000 }),
+      ];
+      await Promise.all(reads.map((read) => assert.rejects(read, (cause) => cause === error)));
+      expect(source.fetchNext.callCount).to.equal(sourceCalls.fetchNext);
+      expect(source.hasMore.callCount).to.equal(sourceCalls.hasMore);
     });
   }
+
+  it('preserves a source failure raised by hasMore', async () => {
+    const source = sinon.stub(new ResultsProviderStub<ArrowBatch>([], emptyItem));
+    const error = new Error('source failed');
+    source.hasMore.onFirstCall().rejects(error);
+    source.hasMore.resolves(false);
+    const converter = new ArrowResultConverter(new ClientContextStub(), source, { schema: sampleThriftSchema });
+    await assert.rejects(
+      () => converter.hasMore(),
+      (cause) => cause === error,
+    );
+    await assert.rejects(
+      () => converter.fetchNext({ limit: 10000 }),
+      (cause) => cause === error,
+    );
+    await assert.rejects(
+      () => converter.hasMore(),
+      (cause) => cause === error,
+    );
+    expect(source.hasMore.calledOnce).to.be.true;
+    expect(source.fetchNext.called).to.be.false;
+  });
 
   it('should convert data', async () => {
     const rowSetProvider = new ResultsProviderStub(

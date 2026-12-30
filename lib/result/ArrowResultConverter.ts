@@ -239,6 +239,9 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
 
   private recordBatchReader?: IterableIterator<RecordBatch<TypeMap>>;
 
+  // Failed reads may have consumed data, so iteration cannot safely resume.
+  private failure?: { error: unknown };
+
   // Remaining rows in current Arrow batch (not the record batch!)
   private remainingRows: number = 0;
 
@@ -276,16 +279,42 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
   }
 
   public async hasMore() {
+    if (this.failure) {
+      throw this.failure.error;
+    }
     if (this.schema.length === 0) {
       return false;
     }
     if (this.prefetchedRecordBatch) {
       return true;
     }
-    return this.source.hasMore();
+    try {
+      return await this.source.hasMore();
+    } catch (error) {
+      return this.fail(error);
+    }
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
+    if (this.failure) {
+      throw this.failure.error;
+    }
+    try {
+      return await this.fetchNextRows(options);
+    } catch (error) {
+      return this.fail(error);
+    }
+  }
+
+  private fail(error: unknown): never {
+    this.failure ??= { error };
+    this.recordBatchReader = undefined;
+    this.prefetchedRecordBatch = undefined;
+    this.remainingRows = 0;
+    throw this.failure.error;
+  }
+
+  private async fetchNextRows(options: ResultsProviderFetchNextOptions) {
     if (this.schema.length === 0) {
       return [];
     }
