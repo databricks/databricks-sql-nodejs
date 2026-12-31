@@ -19,6 +19,7 @@ import { TTableSchema, TColumnDesc, TTypeId } from '../../thrift/TCLIService_typ
 import IClientContext from '../contracts/IClientContext';
 import { RowMode } from '../contracts/IDBSQLSession';
 import HiveDriverError from '../errors/HiveDriverError';
+import { LogLevel } from '../contracts/IDBSQLLogger';
 import IResultsProvider, { ResultsProviderFetchNextOptions } from './IResultsProvider';
 import { ArrowBatch, getSchemaColumns, convertThriftValue, warnOnDuplicateColumnNames } from './utils';
 
@@ -391,8 +392,19 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       const item = this.recordBatchReader?.next() ?? { done: true, value: undefined };
       if (item.done || item.value === undefined) {
         if (this.remainingRows > 0) {
-          throw new HiveDriverError(`Arrow row count mismatch: missing ${this.remainingRows} rows`);
+          const message = `Arrow row count mismatch: missing ${this.remainingRows} rows`;
+          if (this.context.getConfig().failOnRowCountMismatch) {
+            throw new HiveDriverError(message);
+          }
+          this.context
+            .getLogger()
+            .log(
+              LogLevel.warn,
+              `${message}. Returning the available rows; results may be incomplete. ` +
+                'Set failOnRowCountMismatch=true to fail the read instead.',
+            );
         }
+        this.remainingRows = 0;
         this.recordBatchReader = undefined;
       } else {
         // Skip empty batches

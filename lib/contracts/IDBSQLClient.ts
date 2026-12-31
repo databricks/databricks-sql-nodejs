@@ -188,6 +188,16 @@ export type ConnectionOptions = {
   disableRowMaterialization?: boolean;
 
   /**
+   * Fail when an Arrow result contains fewer rows than its declared count.
+   * Defaults to `false`: log a warning and return the available rows, which may
+   * be incomplete. Covers inline and CloudFetch Arrow results. On the kernel
+   * backend, the converter's declared count is derived from the Arrow data.
+   * Extra rows are still trimmed to the declared count. Decompression and
+   * Arrow decoding errors always fail, regardless of this setting.
+   */
+  failOnRowCountMismatch?: boolean;
+
+  /**
    * Enable native kernel-backed `GEOMETRY` and `GEOGRAPHY` results. `true`
    * returns the canonical Arrow value as
    * `{ srid: number, wkb: Buffer }`; `false` (the default) returns WKT / EWKT strings.
