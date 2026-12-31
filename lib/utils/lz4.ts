@@ -22,7 +22,7 @@ function decodeChunks(data: Buffer, napi: Lz4Napi): Array<Buffer> {
     offset += size;
     if (offset > data.length) throw new Error('Truncated LZ4 frame');
   };
-  do {
+  while (offset < data.length) {
     const start = offset;
 
     try {
@@ -47,7 +47,7 @@ function decodeChunks(data: Buffer, napi: Lz4Napi): Array<Buffer> {
       const reason = error instanceof Error ? error.message : String(error);
       throw new HiveDriverError(`LZ4 frame ${decoded.length} at offset ${start}: ${reason}`);
     }
-  } while (offset < data.length);
+  }
   return decoded;
 }
 

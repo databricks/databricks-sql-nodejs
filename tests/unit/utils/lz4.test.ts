@@ -181,6 +181,11 @@ describe('lz4 frame codec (real lz4-napi)', function () {
     expect(decoded.equals(goldenPlaintext)).to.be.true;
   });
 
+  it('decodes an empty payload as no frames', () => {
+    expect(codec!.decodeChunks(Buffer.alloc(0))).to.deep.equal([]);
+    expect(codec!.decode(Buffer.alloc(0))).to.deep.equal(Buffer.alloc(0));
+  });
+
   it('round-trips arbitrary binary payloads (encode then decode)', () => {
     for (const payload of [
       Buffer.alloc(0),
@@ -206,14 +211,12 @@ describe('lz4 frame codec (real lz4-napi)', function () {
 
   it('rejects every partial frame, including after a complete frame', () => {
     const frame = codec!.encode(Buffer.from('payload'));
-    for (let length = 0; length < frame.length; length += 1) {
+    for (let length = 1; length < frame.length; length += 1) {
       expect(() => codec!.decode(frame.subarray(0, length)), `length=${length}`).to.throw(HiveDriverError);
-      if (length > 0) {
-        expect(() => codec!.decode(Buffer.concat([frame, frame.subarray(0, length)]))).to.throw(
-          HiveDriverError,
-          `LZ4 frame 1 at offset ${frame.length}`,
-        );
-      }
+      expect(() => codec!.decode(Buffer.concat([frame, frame.subarray(0, length)]))).to.throw(
+        HiveDriverError,
+        `LZ4 frame 1 at offset ${frame.length}`,
+      );
     }
     expect(() => codec!.decode(Buffer.concat([frame, Buffer.from('trailing bytes')]))).to.throw();
   });

@@ -429,6 +429,24 @@ describe('CloudFetchResultHandler', () => {
     expect(rowCount).to.equal(1);
   });
 
+  it('accepts an empty compressed download and preserves its declared row count', async () => {
+    const context = new ClientContextStub();
+    const source = new ResultsProviderStub(
+      [{ ...sampleRowSet1, resultLinks: sampleRowSet1.resultLinks!.slice(0, 1) }],
+      undefined,
+    );
+    context.invokeWithRetryStub.resolves({
+      request: new Request('http://localhost'),
+      response: new Response(Buffer.alloc(0), { status: 200 }),
+    });
+    const handler = new CloudFetchResultHandler(context, source, {
+      lz4Compressed: true,
+      status: { statusCode: TStatusCode.SUCCESS_STATUS },
+    });
+    expect(await handler.fetchNext({ limit: 10000 })).to.deep.equal({ batches: [], rowCount: 1 });
+    expect(await handler.hasMore()).to.be.false;
+  });
+
   it('should handle LZ4 compressed data', async () => {
     const context = new ClientContextStub();
 

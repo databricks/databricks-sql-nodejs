@@ -58,7 +58,7 @@ export default class ArrowResultHandler implements IResultsProvider<ArrowBatch> 
       }
     });
 
-    if (batches.length === 0) {
+    if (batches.length === 0 && totalRowCount === 0) {
       return {
         batches: [],
         rowCount: 0,
