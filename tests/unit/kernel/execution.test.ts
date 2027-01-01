@@ -50,7 +50,7 @@ class FakeNativeStatement implements KernelStatement {
 
   public readonly isVolumeOperation = false;
 
-  public async fetchNextBatch() {
+  public async fetchNextBatch(): Promise<{ ipcBytes: Buffer } | null> {
     return null;
   }
 
@@ -1606,6 +1606,45 @@ describe('KernelOperationBackend — async (submitStatement) path', () => {
     let thrown: unknown;
     try {
       await op.hasMoreRows();
+    } catch (err) {
+      thrown = err;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const err = thrown as any;
+    expect(err).to.be.instanceOf(HiveDriverError);
+    expect(err.message).to.equal('HTTP 500: Internal Server Error');
+    expect(err.kernelMetadata?.httpStatus).to.equal(500);
+    expect(stmt.closed, 'the wedged statement is closed').to.equal(true);
+  });
+
+  // After a fetched chunk, `hasMoreRows()` reads the next batch ahead and leaves its error to the next `fetchChunk()`.
+  it('fetchChunk() after hasMoreRows() read ahead decodes a failed batch fetch and closes the statement', async () => {
+    const envelope = `__databricks_error__:${JSON.stringify({
+      code: 'Internal',
+      httpStatus: 500,
+      message: 'HTTP 500: Internal Server Error',
+    })}`;
+    const ipcBytes = Buffer.from(tableToIPC(tableFromArrays({ x: Int32Array.from([1, 2]) }), 'stream'));
+    const handle = new FakeNativeStatement();
+    handle.schema = () => ({ ipcBytes });
+    let batchCalls = 0;
+    handle.fetchNextBatch = async () => {
+      batchCalls += 1;
+      if (batchCalls > 1) {
+        throw new Error(envelope);
+      }
+      return { ipcBytes };
+    };
+    const stmt = new FakeAsyncStatement('Succeeded', handle);
+    const op = new DBSQLOperation({ backend: makeAsyncOp(stmt), context: makeContext() });
+    expect(await op.fetchChunk({ maxRows: 2, disableBuffering: true })).to.deep.equal([{ x: 1 }, { x: 2 }]);
+    expect(batchCalls, 'returning the chunk does not read the next batch').to.equal(1);
+    expect(await op.hasMoreRows()).to.equal(true);
+    expect(batchCalls).to.equal(2);
+    expect(stmt.closed, 'hasMoreRows() leaves the failure to fetchChunk()').to.equal(false);
+    let thrown: unknown;
+    try {
+      await op.fetchChunk({ maxRows: 2, disableBuffering: true });
     } catch (err) {
       thrown = err;
     }
