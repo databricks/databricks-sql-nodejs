@@ -308,5 +308,13 @@ describe('ArrowResultConverter', () => {
     expect(bigNumDecimalToString(fromArrow(3), 2)).to.equal('-0.05');
     expect(bigNumDecimalToString(fromArrow(4), 0)).to.equal('12345');
     expect(bigNumDecimalToString(BigInt('-1234567890123456789'), 4)).to.equal('-123456789012345.6789');
+    expect(bigNumDecimalToString(5, 2)).to.equal('0.05');
+    expect(bigNumDecimalToString(-5, 2)).to.equal('-0.05');
+    expect(bigNumDecimalToString(0, 3)).to.equal('0.000');
+    for (const value of [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]) {
+      for (const scale of [0, 2, 18]) {
+        expect(bigNumDecimalToString(value, scale)).to.equal(bigNumDecimalToString(BigInt(value), scale));
+      }
+    }
   });
 });
