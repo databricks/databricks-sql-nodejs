@@ -1,6 +1,6 @@
 # Lessons
 
-<!-- distilled-through: 2026-11-18 -->
+<!-- distilled-through: 2026-12-17 -->
 
 ## Configuration and authentication
 - L-0001 (3×, #457): Trace option support through DBSQLClient, auth adapters and each transport. Type declarations and class comments do not establish forwarding; shared preparation can precede backend-specific filtering.
@@ -34,8 +34,9 @@
 - L-0027 (1×, #523): Check sibling Python/Go driver semantics when changing cross-cutting SQLSTATE, caching or recovery behavior.
 - L-0028 (2×, #543 #535): Keep native regeneration/pin changes and unrelated observable behavior changes focused and document each user-facing change separately.
 - L-0029 (2×, #535 #594): Published-library overrides and lockfiles do not constrain downstream runtime dependencies. Fix declared ranges and test those ranges instead of claiming local overrides protect consumers.
-- L-0030 (1×, #535): Security pins must not downgrade an already patched resolution; verify the advisory applies to the exact package.
+- L-0030 (2×, #674 #535): Security pins must not downgrade a patched resolution; verify the advisory applies to the exact package. Test that declared and installed versions meet the first fully patched patch release, including its transitive fix, not just the major.
 - L-0031 (1×, #568): Put backend-shared code in neutral utilities. Preserve deep-import compatibility with deprecated re-export shims and smoke tests when moving modules.
+- L-0076 (1×, #674): Load ESM-only runtime dependencies with dynamic import() at first use, never top-level, and guard with a CJS require('@databricks/sql') compat test.
 
 ## Errors, logging and telemetry
 - L-0032 (1×, #514): Negative tests must assert the intended error shape or message so unrelated warehouse/auth failures cannot satisfy them.
@@ -68,6 +69,7 @@
 - L-0057 (1×, #595): ProxyAgent needs TLS options at its top level. Verify proxy TLS/mTLS with a real CONNECT proxy and generated test certificate.
 - L-0058 (1×, #577): Merge Arrow result rows with indexed concatChunks copies. Preserve provider batches and track owned leftover slices with offsets.
 - L-0059 (1×, #611): Every auxiliary HTTP request, including OAuth, exchange and CloudFetch, must use the connection provider's getAgent to honor proxy/TLS settings.
+- L-0077 (1×, #674): If a step after starting a local listener (e.g. OAuth callback server) throws, stop the listener, catch/log close errors, then rethrow the original error so nothing leaks or hangs.
 
 ## Bot workflow and CI
 - L-0060 (1×, #499): In bot workflows with both schedule and workflow_dispatch triggers, keep numeric input knobs string-typed and parse them downstream.
