@@ -1168,7 +1168,13 @@ describe('DBSQLClient feature flag lifecycle', () => {
       await clients[0].close();
       expect(contexts.has('workspace:123')).to.be.true;
       await clients[1].close();
-      expect(contexts.has('workspace:123')).to.be.false;
+      expect(contexts.has('workspace:123')).to.be.true;
+      // A later client in the same process reuses the fresh flags instead of refetching.
+      const next = new DBSQLClient();
+      await next.connect(oauth ? oauthOptions : options);
+      expect(await (next as any).getFeatureFlagCache().getInt32(options.host, 'sampleLimit')).to.equal(42);
+      expect(fetch.callCount).to.equal(1);
+      await next.close();
     });
   }
 

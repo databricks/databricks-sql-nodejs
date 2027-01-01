@@ -35,7 +35,8 @@ export interface FeatureFlagContext {
  * Acquire/release a context per consumer; each reader uses its caller's auth.
  * Responsibilities:
  *   - dedupe in-flight fetches (thundering-herd protection);
- *   - ref-count so context goes away when the last consumer closes;
+ *   - ref-count so context goes away when the last consumer closes and its
+ *     cached values have expired;
  *   - clamp server-provided TTL into a safe band.
  *
  * Workspace ID partitions SPOG traffic; normalized host is the fallback.
@@ -63,7 +64,21 @@ export default class FeatureFlagCache {
     return workspace ? `workspace:${workspace}` : `host:${buildTelemetryUrl(host, '') ?? host}`;
   }
 
+  private static isExpired(ctx: FeatureFlagContext): boolean {
+    return !ctx.lastFetched || Date.now() - ctx.lastFetched.getTime() > ctx.cacheDuration;
+  }
+
+  /** Drops unreferenced contexts unless they hold non-empty flags still within TTL. */
+  private pruneIdle(): void {
+    for (const [key, ctx] of this.contexts) {
+      if (ctx.refCount <= 0 && (FeatureFlagCache.isExpired(ctx) || !ctx.flags?.size)) {
+        this.contexts.delete(key);
+      }
+    }
+  }
+
   getOrCreateContext(host: string): FeatureFlagContext {
+    this.pruneIdle();
     const key = this.cacheKey(host);
     let ctx = this.contexts.get(key);
     if (!ctx) {
@@ -81,10 +96,8 @@ export default class FeatureFlagCache {
     const key = this.cacheKey(host);
     const ctx = this.contexts.get(key);
     if (ctx) {
-      ctx.refCount -= 1;
-      if (ctx.refCount <= 0) {
-        this.contexts.delete(key);
-      }
+      ctx.refCount = Math.max(0, ctx.refCount - 1);
+      this.pruneIdle();
     }
   }
 
@@ -96,9 +109,7 @@ export default class FeatureFlagCache {
       return undefined;
     }
 
-    const isExpired = !ctx.lastFetched || Date.now() - ctx.lastFetched.getTime() > ctx.cacheDuration;
-
-    if (isExpired) {
+    if (FeatureFlagCache.isExpired(ctx)) {
       if (!ctx.fetchPromise) {
         ctx.fetchPromise = this.fetchFeatureFlags(host)
           .then((flags) => {
