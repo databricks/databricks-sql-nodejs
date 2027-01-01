@@ -6,6 +6,7 @@ import {
   TypeMap,
   DataType,
   Type,
+  DateUnit,
   Interval,
   IntervalUnit,
   StructRow,
@@ -15,7 +16,7 @@ import {
   RecordBatchReader,
   util as arrowUtils,
 } from 'apache-arrow';
-import { TTableSchema, TColumnDesc, TTypeId } from '../../thrift/TCLIService_types';
+import { TTableSchema, TColumnDesc, TTypeId, TPrimitiveTypeEntry } from '../../thrift/TCLIService_types';
 import IClientContext from '../contracts/IClientContext';
 import { RowMode } from '../contracts/IDBSQLSession';
 import HiveDriverError from '../errors/HiveDriverError';
@@ -27,6 +28,7 @@ const { isArrowBigNumSymbol, bigNumToBigInt } = arrowUtils;
 type ArrowSchema = Schema<TypeMap>;
 type ArrowSchemaField = Field<DataType<Type, TypeMap>>;
 type ValueConverter = (value: any) => any;
+type CellReader = (rowIndex: number) => any;
 
 const identity: ValueConverter = (value) => value;
 
@@ -195,24 +197,30 @@ export function bigNumDecimalToString(value: bigint | string, scale: number): st
 }
 
 /**
- * Returns the unscaled value of an Arrow Decimal128 as a number.
+ * Returns the unscaled value of the Arrow Decimal128 stored in
+ * `words[base..base + 3]` when it is a safe integer, otherwise `undefined`.
  *
  * Decimal128 is four little-endian 32-bit words. If words 2–3 are pure sign
- * extension of word 1, the unscaled value fits in an int64, and we return it
- * directly when it's a safe integer; otherwise fall back to `bigNumToBigInt`.
+ * extension of word 1, the unscaled value fits in an int64.
  */
-function decimalToNumber(value: Uint32Array & Parameters<typeof bigNumToBigInt>[0]): number {
-  if (value.length === 4) {
-    const high = value[1] | 0;
-    const signExtension = high < 0 ? 0xffffffff : 0;
-    if (value[2] === signExtension && value[3] === signExtension) {
-      const unscaled = high * 0x100000000 + value[0];
-      if (Number.isSafeInteger(unscaled)) {
-        return unscaled;
-      }
+function decimalWordsToSafeInteger(words: Uint32Array, base: number): number | undefined {
+  const high = words[base + 1] | 0;
+  const signExtension = high < 0 ? 0xffffffff : 0;
+  if (words[base + 2] === signExtension && words[base + 3] === signExtension) {
+    const unscaled = high * 0x100000000 + words[base];
+    if (Number.isSafeInteger(unscaled)) {
+      return unscaled;
     }
   }
-  return Number(bigNumToBigInt(value));
+  return undefined;
+}
+
+/**
+ * Returns the unscaled value of an Arrow Decimal128 as a number, falling back
+ * to `bigNumToBigInt` when it is not a safe integer.
+ */
+function decimalToNumber(value: Uint32Array & Parameters<typeof bigNumToBigInt>[0]): number {
+  return (value.length === 4 ? decimalWordsToSafeInteger(value, 0) : undefined) ?? Number(bigNumToBigInt(value));
 }
 
 export default class ArrowResultConverter implements IResultsProvider<Array<any>> {
@@ -395,9 +403,9 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       const table = new Table(batch);
       return this.getObjectRows(table.schema, table.toArray().slice(0, rowCount));
     }
-    const vectors = this.schema.map((column, index) => batch.getChildAt(index));
     const keys = arrayRows ? names.map((name, index) => index) : names;
-    const converters = this.schema.map((column, index) => {
+    const readers = this.schema.map((column, index) => {
+      const vector = batch.getChildAt(index);
       const convert = this.getArrowValueConverter(fields[index]);
       const descriptor = column.typeDesc.types[0]?.primitiveEntry;
       const thriftType =
@@ -405,18 +413,77 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         (descriptor?.type === TTypeId.DECIMAL_TYPE || descriptor?.type === TTypeId.BIGINT_TYPE)
           ? undefined
           : descriptor;
-      return (value: any) => (value === null ? null : convertThriftValue(thriftType, convert(value)));
+      const readCell: CellReader = (rowIndex) => {
+        const value = vector?.get(rowIndex) ?? null;
+        return value === null ? null : convertThriftValue(thriftType, convert(value));
+      };
+      return (vector && this.getTypedCellReader(vector, thriftType, readCell)) ?? readCell;
     });
     const rows: Array<any> = new Array(rowCount);
     for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
       const row: any = arrayRows ? [] : {};
       for (let columnIndex = 0; columnIndex < names.length; columnIndex += 1) {
-        const value = converters[columnIndex](vectors[columnIndex]?.get(rowIndex) ?? null);
-        row[keys[columnIndex]] = value;
+        row[keys[columnIndex]] = readers[columnIndex](rowIndex);
       }
       rows[rowIndex] = row;
     }
     return rows;
+  }
+
+  // Returns a reader that decodes cells straight from the column's Arrow buffers,
+  // producing the same value as `Vector.get` plus `getArrowValueConverter`, or
+  // `undefined` when the column has no such fast path. `readCell` is the generic
+  // reader, used for DECIMAL values that are not safe integers.
+  private getTypedCellReader(
+    vector: Vector,
+    thriftType: TPrimitiveTypeEntry | undefined,
+    readCell: CellReader,
+  ): CellReader | undefined {
+    if (vector.data.length !== 1) {
+      return undefined;
+    }
+    const data = vector.data[0];
+    const { type, values } = data;
+    if (DataType.isDecimal(type) && type.bitWidth === 128 && values instanceof Uint32Array) {
+      const { scale } = type;
+      const divisor = 10 ** scale;
+      const preserve = this.preserveBigNumericPrecision;
+      return (rowIndex) => {
+        if (!data.getValid(rowIndex)) {
+          return null;
+        }
+        const unscaled = decimalWordsToSafeInteger(values, 4 * rowIndex);
+        if (unscaled === undefined) {
+          return readCell(rowIndex);
+        }
+        return convertThriftValue(
+          thriftType,
+          preserve ? bigNumDecimalToString(BigInt(unscaled), scale) : unscaled / divisor,
+        );
+      };
+    }
+    const offsets = data.valueOffsets;
+    if (DataType.isUtf8(type) && values instanceof Uint8Array && offsets instanceof Int32Array) {
+      const bytes = Buffer.from(values.buffer, values.byteOffset, values.byteLength);
+      return (rowIndex) => {
+        if (!data.getValid(rowIndex)) {
+          return null;
+        }
+        let start = offsets[rowIndex];
+        const end = offsets[rowIndex + 1];
+        // `Vector.get` decodes with a default `TextDecoder`, which drops a leading
+        // byte order mark; `Buffer#toString` keeps it.
+        if (end - start >= 3 && bytes[start] === 0xef && bytes[start + 1] === 0xbb && bytes[start + 2] === 0xbf) {
+          start += 3;
+        }
+        return convertThriftValue(thriftType, bytes.toString('utf8', start, end));
+      };
+    }
+    if (DataType.isDate(type) && type.unit === DateUnit.DAY && values instanceof Int32Array) {
+      return (rowIndex) =>
+        data.getValid(rowIndex) ? convertThriftValue(thriftType, new Date(86400000 * values[rowIndex])) : null;
+    }
+    return undefined;
   }
 
   private getArrowValueConverter(field?: ArrowSchemaField): ValueConverter {
