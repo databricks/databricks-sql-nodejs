@@ -237,7 +237,10 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
 
   private readonly rowMode: RowMode;
 
-  private recordBatchReader?: IterableIterator<RecordBatch<TypeMap>>;
+  private recordBatchReader?: Iterator<RecordBatch<TypeMap>> | AsyncIterator<RecordBatch<TypeMap>>;
+
+  // Bytes of the current Arrow batch when it is streamed
+  private byteStream?: AsyncIterator<Uint8Array>;
 
   // Remaining rows in current Arrow batch (not the record batch!)
   private remainingRows: number = 0;
@@ -319,7 +322,7 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // batch, so discard the batch reader
       this.remainingRows -= result.length;
       if (this.remainingRows === 0) {
-        this.recordBatchReader = undefined;
+        await this.endArrowBatch();
       }
 
       // Prefetch the next record batch
@@ -348,7 +351,18 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         }
 
         const arrowBatch = await this.source.fetchNext(options); // eslint-disable-line no-await-in-loop
-        if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
+        if (arrowBatch.stream) {
+          // Record batches are read as their bytes arrive. The reader does not pass `return()` on to this iterator.
+          const byteStream = arrowBatch.stream[Symbol.asyncIterator]();
+          this.byteStream = byteStream;
+          if (arrowBatch.rowCount > 0) {
+            // eslint-disable-next-line no-await-in-loop
+            this.recordBatchReader = await RecordBatchReader.from<TypeMap>({
+              [Symbol.asyncIterator]: () => byteStream,
+            });
+            this.remainingRows = arrowBatch.rowCount;
+          }
+        } else if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
           const reader = RecordBatchReader.from<TypeMap>(arrowBatch.batches);
           this.recordBatchReader = reader[Symbol.iterator]();
           this.remainingRows = arrowBatch.rowCount;
@@ -359,15 +373,29 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // in this case we fall back to a "done" state, and the `while` loop will do one more iteration attempting
       // to create a new reader. Eventually it will either succeed or reach end of source. This scenario also
       // handles readers which are already empty
-      const item = this.recordBatchReader?.next() ?? { done: true, value: undefined };
+      const item = (await this.recordBatchReader?.next()) ?? { done: true, value: undefined }; // eslint-disable-line no-await-in-loop
       if (item.done || item.value === undefined) {
-        this.recordBatchReader = undefined;
+        await this.endArrowBatch(); // eslint-disable-line no-await-in-loop
       } else {
         // Skip empty batches
         // eslint-disable-next-line no-lonely-if
         if (item.value.numRows > 0) {
           this.prefetchedRecordBatch = item.value;
         }
+      }
+    }
+  }
+
+  // Discards the current Arrow batch once its rows are read. A streamed one is read to its end, not aborted, so its
+  // download completes (and reports its metrics) before the next one is read; a download error is thrown here.
+  private async endArrowBatch() {
+    const { byteStream } = this;
+    this.recordBatchReader = undefined;
+    this.byteStream = undefined;
+    if (byteStream) {
+      // eslint-disable-next-line no-await-in-loop
+      while (!(await byteStream.next()).done) {
+        // Drop the bytes after the batch's rows
       }
     }
   }
