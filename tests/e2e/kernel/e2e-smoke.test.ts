@@ -13,9 +13,29 @@
 // limitations under the License.
 
 import { expect } from 'chai';
+import sinon from 'sinon';
 import { tableFromIPC } from 'apache-arrow';
+import { DBSQLClient } from '../../../lib';
 import { tryGetKernelNative, KernelConnection, KernelStatement } from '../../../lib/kernel/KernelNativeLoader';
+import { KernelColumnarBatch } from '../../../lib/kernel/KernelColumnarBatch';
+import KernelOperationBackend from '../../../lib/kernel/KernelOperationBackend';
 import config from '../utils/config';
+
+// The pinned binding's typings may predate `fetchNextColumnarBatch()`.
+type ColumnarStatement = KernelStatement & { fetchNextColumnarBatch?: () => Promise<KernelColumnarBatch | null> };
+
+// One column per layout the columnar path rebuilds by hand: the Null type (no
+// buffers), a Boolean bitmap with nulls, Struct and List children (with
+// nulls), and a primitive.
+const COLUMNAR_PARITY_QUERY = `
+  SELECT
+    NULL AS n,
+    IF(id % 3 = 1, NULL, id % 2 = 0) AS b,
+    IF(id % 4 = 2, NULL, named_struct('a', id, 's', CAST(id AS STRING))) AS st,
+    IF(id % 5 = 3, NULL, sequence(0, id % 3)) AS arr,
+    id AS i
+  FROM range(0, 10)
+  ORDER BY id`;
 
 // End-to-end smoke test against a live warehouse:
 //   1. Open a kernel `Session` over PAT.
@@ -87,6 +107,44 @@ describe('kernel native binding — end-to-end smoke', function smoke() {
       } finally {
         await statement.close();
       }
+    } finally {
+      await connection.close();
+    }
+  });
+
+  // Unit tests rebuild columnar batches from JS-built buffers; this checks the
+  // binding's own buffers against its IPC output for the same query.
+  it('returns the same rows through fetchNextColumnarBatch() as through fetchNextBatch()', async function parity() {
+    if (typeof (binding.Statement.prototype as ColumnarStatement).fetchNextColumnarBatch !== 'function') {
+      // eslint-disable-next-line no-invalid-this
+      this.skip();
+    }
+    const connection: KernelConnection = await binding.openSession({ hostName, httpPath, token });
+    try {
+      const fetchRows = async (columnar: boolean) => {
+        const statement: ColumnarStatement = await connection.executeStatement(COLUMNAR_PARITY_QUERY);
+        const op = new KernelOperationBackend({ statement, context: new DBSQLClient() });
+        try {
+          if (!columnar) {
+            sinon.stub(statement, 'fetchNextColumnarBatch').value(undefined);
+          }
+          const ipcFetch = sinon.spy(statement, 'fetchNextBatch');
+          const rows: Array<object> = [];
+          // eslint-disable-next-line no-await-in-loop
+          while (await op.hasMore()) {
+            // eslint-disable-next-line no-await-in-loop
+            rows.push(...(await op.fetchChunk({ limit: 1000 })));
+          }
+          return { rows, ipcFetches: ipcFetch.callCount };
+        } finally {
+          sinon.restore();
+          await op.close();
+        }
+      };
+      const ipc = await fetchRows(false);
+      expect(ipc.rows).to.have.length(10);
+      expect(ipc.ipcFetches).to.be.greaterThan(0);
+      expect(await fetchRows(true)).to.deep.equal({ rows: ipc.rows, ipcFetches: 0 });
     } finally {
       await connection.close();
     }
