@@ -358,6 +358,47 @@ describe('KernelAuth + KernelBackend — OAuth M2M auth flow', () => {
         /`persistence` is not supported on OAuth M2M/,
       );
     });
+
+    it('accepts `persistence: null` on M2M and Azure SP, as no persistence', () => {
+      const m2m: ConnectionOptions = {
+        host: 'example.cloud.databricks.com',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        oauthClientId: 'client-uuid',
+        oauthClientSecret: 'dose-fake-secret',
+        persistence: null as never,
+      };
+      const azureSp: ConnectionOptions = {
+        host: 'adb-12345.0.azuredatabricks.net',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        oauthClientId: 'entra-app-id',
+        oauthClientSecret: 'entra-secret',
+        persistence: null as never,
+      };
+
+      expect(buildKernelConnectionOptions(m2m).authMode).to.equal('OAuthM2m');
+      expect(buildKernelConnectionOptions(azureSp).authMode).to.equal('AzureSpM2m');
+    });
+
+    it('rejects a `persistence` hook on Azure SP', () => {
+      const opts: ConnectionOptions = {
+        host: 'adb-12345.0.azuredatabricks.net',
+        path: '/sql/1.0/warehouses/abc',
+        authType: 'databricks-oauth',
+        oauthClientId: 'entra-app-id',
+        oauthClientSecret: 'entra-secret',
+        persistence: {
+          read: async () => undefined,
+          persist: async () => undefined,
+        },
+      };
+
+      expect(() => buildKernelConnectionOptions(opts)).to.throw(
+        HiveDriverError,
+        /`persistence` is not supported on Azure service-principal M2M/,
+      );
+    });
   });
 
   describe('KernelBackend.connect + openSession (M2M)', () => {

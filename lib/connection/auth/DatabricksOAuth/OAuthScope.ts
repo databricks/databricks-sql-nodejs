@@ -31,3 +31,13 @@ export function normalizeOAuthScopes(scopes?: ReadonlyArray<string>): OAuthScope
   }
   return [...result];
 }
+
+// Order-insensitive comparison; unknown (unrecorded) scopes on either side count as a match.
+export function scopesMatch(tokenScopes?: OAuthScopes, expectedScopes?: OAuthScopes): boolean {
+  if (!tokenScopes || !expectedScopes) {
+    return true;
+  }
+  const expected = new Set(expectedScopes);
+  const actual = new Set(tokenScopes);
+  return actual.size === expected.size && [...actual].every((scope) => expected.has(scope));
+}

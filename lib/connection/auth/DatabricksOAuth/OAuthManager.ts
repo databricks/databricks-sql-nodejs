@@ -29,6 +29,20 @@ function getDatabricksOIDCUrl(host: string): string {
   return `${schema}${host}${trailingSlash}oidc`;
 }
 
+/**
+ * True when Thrift authenticates an Azure host with Microsoft Entra (`AzureOAuthManager`), i.e.
+ * `useDatabricksOAuthInAzure` is not set. The kernel path uses it to decide whether a shared
+ * host-keyed token store is safe: Entra tokens and in-house tokens must not share one store.
+ */
+export function usesAzureEntraOAuth(host: string, useDatabricksOAuthInAzure?: boolean): boolean {
+  if (useDatabricksOAuthInAzure) {
+    return false;
+  }
+  const normalized = host.toLowerCase().replace('https://', '').split('/')[0];
+  const azureDomains = ['.azuredatabricks.net', '.databricks.azure.us', '.databricks.azure.cn'];
+  return azureDomains.some((domain) => normalized.endsWith(domain));
+}
+
 export default abstract class OAuthManager {
   protected readonly context: IClientContext;
 
@@ -232,19 +246,17 @@ export default abstract class OAuthManager {
       return new DatabricksOAuthManager(options);
     }
 
+    if (usesAzureEntraOAuth(host, options.useDatabricksOAuthInAzure)) {
+      // eslint-disable-next-line @typescript-eslint/no-use-before-define
+      return new AzureOAuthManager(options);
+    }
+
     if (options.useDatabricksOAuthInAzure) {
       const azureDomains = ['.azuredatabricks.net', '.databricks.azure.cn'];
       const isAzureDomain = azureDomains.some((domain) => host.endsWith(domain));
       if (isAzureDomain) {
         // eslint-disable-next-line @typescript-eslint/no-use-before-define
         return new DatabricksOAuthManager(options);
-      }
-    } else {
-      const azureDomains = ['.azuredatabricks.net', '.databricks.azure.us', '.databricks.azure.cn'];
-      const isAzureDomain = azureDomains.some((domain) => host.endsWith(domain));
-      if (isAzureDomain) {
-        // eslint-disable-next-line @typescript-eslint/no-use-before-define
-        return new AzureOAuthManager(options);
       }
     }
 
