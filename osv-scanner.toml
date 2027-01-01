@@ -30,3 +30,28 @@
 # This file starts empty -- populate iteratively as the first scan run
 # surfaces real false positives or dev-only findings worth excluding.
 # Do not pre-populate with speculative suppressions.
+
+[[IgnoredVulns]]
+id = "CVE-2023-54429"
+# http-proxy 0.5.10 through 1.18.1: setupOutgoing() copies a client's Trailer
+# header into non-chunked outgoing requests, so one request crashes the
+# proxying process. No fixed release exists (1.18.1 is the latest).
+#
+# Dev-only: http-proxy is a devDependency that the e2e tests
+# (tests/e2e/proxy.test.ts, http_transport.test.ts, custom_headers.test.ts) use
+# to run a local forward proxy. Nothing under lib/ imports it and it is not in
+# the published package. Re-review on expiry, or sooner if a fixed release ships.
+ignoreUntil = 2027-06-30
+reason = "dev-only (e2e test proxy); http-proxy is not imported by lib/ or shipped, and no fixed release exists."
+
+[[IgnoredVulns]]
+id = "CVE-2026-112366"
+# Picomatch through 4.0.7: ReDoS from single-branch repeated extglob patterns
+# such as +(*). No fixed release exists on either the 2.x or 4.x line.
+#
+# Dev-only: picomatch 2.3.2 arrives through @typescript-eslint -> globby ->
+# fast-glob -> micromatch, which expands the lint toolchain's own globs. The
+# driver never matches globs and nothing under lib/ imports it. Re-review on
+# expiry, or sooner if a fixed release ships.
+ignoreUntil = 2027-06-30
+reason = "dev-only (@typescript-eslint glob matching); picomatch is not imported by lib/ or shipped, and no fixed release exists."
