@@ -1,9 +1,12 @@
 import { expect } from 'chai';
 import sinon from 'sinon';
 import http from 'http';
+import { createHash } from 'crypto';
 import { AddressInfo } from 'net';
 import { DBSQLClient } from '../../lib';
 import { ClientConfig } from '../../lib/contracts/IClientContext';
+import IDBSQLSession from '../../lib/contracts/IDBSQLSession';
+import IOperation from '../../lib/contracts/IOperation';
 import CloudFetchResultHandler from '../../lib/result/CloudFetchResultHandler';
 import ArrowResultConverter from '../../lib/result/ArrowResultConverter';
 import ResultSlicer from '../../lib/result/ResultSlicer';
@@ -100,40 +103,57 @@ describe('CloudFetch', () => {
     expect(fetchedRowCount).to.be.equal(queriedRowsCount);
   });
 
-  it('should not use LZ4 compression with cloud fetch', async () => {
-    const cloudFetchConcurrentDownloads = 5;
-    const session = await openSession({
-      cloudFetchConcurrentDownloads,
-      useLZ4Compression: true, // This is ignored when cloud fetch is enabled
-    });
-
-    const queriedRowsCount = 10000000; // result has to be quite big to enable CloudFetch
-    const operation = await session.executeStatement(
-      `
-        SELECT *
-        FROM range(0, ${queriedRowsCount}) AS t1
-        LEFT JOIN (SELECT 1) AS t2
+  it('should use LZ4 compression with cloud fetch', async () => {
+    const client = new DBSQLClient();
+    client.getConfig().cloudFetchConcurrentDownloads = 5;
+    client.getConfig().useLZ4Compression = true;
+    let session: IDBSQLSession | undefined;
+    let operation: IOperation | undefined;
+    try {
+      await client.connect({ host: config.host, path: config.path, token: config.token });
+      session = await client.openSession({ initialCatalog: config.catalog, initialSchema: config.schema });
+      // Keep the compressed result large enough to exercise CloudFetch.
+      const queriedRowsCount = 250000;
+      operation = await session.executeStatement(
+        `
+        SELECT id, sha2(CAST(id AS STRING), 512) AS payload
+        FROM range(${queriedRowsCount})
+        ORDER BY id
       `,
-      {
-        maxRows: null, // disable DirectResults
-        useCloudFetch: true, // tell server that we would like to use CloudFetch
-      },
-    );
+        // Disable DirectResults so fetching exercises the CloudFetch handler.
+        { maxRows: null, useCloudFetch: true },
+      );
+      await operation.finished();
+      // @ts-expect-error TS2339: Property getResultHandler does not exist on type IOperation
+      const resultHandler = await operation.getResultHandler();
+      expect(resultHandler).to.be.instanceof(ResultSlicer);
+      expect(resultHandler.source).to.be.instanceof(ArrowResultConverter);
+      expect(resultHandler.source.source).to.be.instanceOf(CloudFetchResultHandler);
+      expect(resultHandler.source.source.isLZ4Compressed).to.be.true;
 
-    // We're going to examine some internals of operation, so explicitly wait for completion
-    await operation.finished();
-
-    // Check if we're actually getting data via CloudFetch
-    // @ts-expect-error TS2339: Property getResultHandler does not exist on type IOperation
-    const resultHandler = await operation.getResultHandler();
-    expect(resultHandler).to.be.instanceof(ResultSlicer);
-    expect(resultHandler.source).to.be.instanceof(ArrowResultConverter);
-    expect(resultHandler.source.source).to.be.instanceOf(CloudFetchResultHandler);
-    // LZ4 compression should not be enabled with cloud fetch
-    expect(resultHandler.source.source.isLZ4Compressed).to.be.false;
-
-    const chunk = await operation.fetchChunk({ maxRows: 100000, disableBuffering: true });
-    expect(chunk.length).to.be.gt(0);
+      let rowCount = 0;
+      // eslint-disable-next-line no-await-in-loop
+      while (await operation.hasMoreRows()) {
+        // eslint-disable-next-line no-await-in-loop
+        const chunk = (await operation.fetchChunk({ maxRows: 10000 })) as Array<{ id: number; payload: string }>;
+        for (const row of chunk) {
+          expect(Number(row.id)).to.equal(rowCount);
+          expect(row.payload).to.equal(createHash('sha512').update(String(rowCount)).digest('hex'));
+          rowCount += 1;
+        }
+      }
+      expect(rowCount).to.equal(queriedRowsCount);
+    } finally {
+      try {
+        await operation?.close();
+      } finally {
+        try {
+          await session?.close();
+        } finally {
+          await client.close();
+        }
+      }
+    }
   });
 
   it('should surface HTTP status and download context when CloudFetch retries are exhausted', async () => {

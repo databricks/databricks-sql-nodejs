@@ -165,6 +165,8 @@ export default class DBSQLClient extends EventEmitter implements IDBSQLClient, I
 
       disableRowMaterialization: false,
 
+      failOnRowCountMismatch: false,
+
       // Telemetry defaults are sourced from DEFAULT_TELEMETRY_CONFIG so
       // every component reads from the same single frozen const. Mapping the
       // unprefixed TelemetryConfiguration keys to the `telemetry`-prefixed
@@ -738,6 +740,10 @@ export default class DBSQLClient extends EventEmitter implements IDBSQLClient, I
     // Opt-in: fetch and parse batches but skip per-cell row materialization.
     if (options.disableRowMaterialization !== undefined) {
       this.config.disableRowMaterialization = options.disableRowMaterialization;
+    }
+
+    if (options.failOnRowCountMismatch !== undefined) {
+      this.config.failOnRowCountMismatch = options.failOnRowCountMismatch;
     }
 
     // Retry-policy knobs. These live in ClientConfig (consumed by the Thrift

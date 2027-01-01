@@ -19,6 +19,7 @@ import { TTableSchema, TColumnDesc, TTypeId } from '../../thrift/TCLIService_typ
 import IClientContext from '../contracts/IClientContext';
 import { RowMode } from '../contracts/IDBSQLSession';
 import HiveDriverError from '../errors/HiveDriverError';
+import { LogLevel } from '../contracts/IDBSQLLogger';
 import IResultsProvider, { ResultsProviderFetchNextOptions } from './IResultsProvider';
 import { ArrowBatch, getSchemaColumns, convertThriftValue, warnOnDuplicateColumnNames } from './utils';
 
@@ -239,6 +240,9 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
 
   private recordBatchReader?: IterableIterator<RecordBatch<TypeMap>>;
 
+  // Failed reads may have consumed data, so iteration cannot safely resume.
+  private failure?: { error: unknown };
+
   // Remaining rows in current Arrow batch (not the record batch!)
   private remainingRows: number = 0;
 
@@ -276,16 +280,42 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
   }
 
   public async hasMore() {
+    if (this.failure) {
+      throw this.failure.error;
+    }
     if (this.schema.length === 0) {
       return false;
     }
     if (this.prefetchedRecordBatch) {
       return true;
     }
-    return this.source.hasMore();
+    try {
+      return await this.source.hasMore();
+    } catch (error) {
+      return this.fail(error);
+    }
   }
 
   public async fetchNext(options: ResultsProviderFetchNextOptions) {
+    if (this.failure) {
+      throw this.failure.error;
+    }
+    try {
+      return await this.fetchNextRows(options);
+    } catch (error) {
+      return this.fail(error);
+    }
+  }
+
+  private fail(error: unknown): never {
+    this.failure ??= { error };
+    this.recordBatchReader = undefined;
+    this.prefetchedRecordBatch = undefined;
+    this.remainingRows = 0;
+    throw this.failure.error;
+  }
+
+  private async fetchNextRows(options: ResultsProviderFetchNextOptions) {
     if (this.schema.length === 0) {
       return [];
     }
@@ -348,7 +378,7 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
         }
 
         const arrowBatch = await this.source.fetchNext(options); // eslint-disable-line no-await-in-loop
-        if (arrowBatch.batches.length > 0 && arrowBatch.rowCount > 0) {
+        if (arrowBatch.rowCount > 0) {
           const reader = RecordBatchReader.from<TypeMap>(arrowBatch.batches);
           this.recordBatchReader = reader[Symbol.iterator]();
           this.remainingRows = arrowBatch.rowCount;
@@ -361,6 +391,20 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       // handles readers which are already empty
       const item = this.recordBatchReader?.next() ?? { done: true, value: undefined };
       if (item.done || item.value === undefined) {
+        if (this.remainingRows > 0) {
+          const message = `Arrow row count mismatch: missing ${this.remainingRows} rows`;
+          if (this.context.getConfig().failOnRowCountMismatch) {
+            throw new HiveDriverError(message);
+          }
+          this.context
+            .getLogger()
+            .log(
+              LogLevel.warn,
+              `${message}. Returning the available rows; results may be incomplete. ` +
+                'Set failOnRowCountMismatch=true to fail the read instead.',
+            );
+        }
+        this.remainingRows = 0;
         this.recordBatchReader = undefined;
       } else {
         // Skip empty batches

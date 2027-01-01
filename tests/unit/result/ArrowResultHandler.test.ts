@@ -39,7 +39,7 @@ const sampleRowSet1LZ4Compressed: TRowSet = {
   rows: [],
   arrowBatches: sampleRowSet1.arrowBatches?.map((item) => ({
     ...item,
-    batch: compressFrameSync(item.batch),
+    batch: Buffer.concat([compressFrameSync(item.batch.subarray(0, 16)), compressFrameSync(item.batch.subarray(16))]),
   })),
 };
 
@@ -95,8 +95,27 @@ describe('ArrowResultHandler', () => {
     expect(await result.hasMore()).to.be.false;
 
     const expectedBatches = sampleRowSet1.arrowBatches?.map(({ batch }) => batch) ?? [];
-    expect(batches).to.deep.eq([sampleArrowSchema, ...expectedBatches]);
+    expect(Buffer.concat(batches)).to.deep.eq(Buffer.concat([sampleArrowSchema, ...expectedBatches]));
   });
+
+  for (const rowCount of [0, 2]) {
+    it(`accepts an empty compressed batch and preserves its declared ${rowCount} rows`, async () => {
+      const source = new ResultsProviderStub(
+        [{ ...sampleRowSet1, arrowBatches: [{ batch: Buffer.alloc(0), rowCount: new Int64(rowCount) }] }],
+        undefined,
+      );
+      const handler = new ArrowResultHandler(new ClientContextStub(), source, {
+        arrowSchema: sampleArrowSchema,
+        lz4Compressed: true,
+        status: { statusCode: TStatusCode.SUCCESS_STATUS },
+      });
+      expect(await handler.fetchNext({ limit: 10000 })).to.deep.equal({
+        batches: rowCount === 0 ? [] : [sampleArrowSchema],
+        rowCount,
+      });
+      expect(await handler.hasMore()).to.be.false;
+    });
+  }
 
   it('should not buffer any data', async () => {
     const rowSetProvider = new ResultsProviderStub([sampleRowSet1], undefined);

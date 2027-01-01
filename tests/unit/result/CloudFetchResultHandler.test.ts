@@ -1,5 +1,6 @@
 import { expect, AssertionError } from 'chai';
 import sinon, { SinonStub } from 'sinon';
+import assert from 'assert';
 import { execFileSync } from 'child_process';
 import http from 'http';
 import https from 'https';
@@ -20,6 +21,7 @@ import ResultsProviderStub from '../.stubs/ResultsProviderStub';
 import { TRowSet, TSparkArrowResultLink, TStatusCode, TTypeId } from '../../../thrift/TCLIService_types';
 import { ArrowBatch } from '../../../lib/result/utils';
 import RetryError, { RetryErrorCode } from '../../../lib/errors/RetryError';
+import HiveDriverError from '../../../lib/errors/HiveDriverError';
 
 import BaseClientContextStub from '../.stubs/ClientContextStub';
 import { ClientConfig } from '../../../lib/contracts/IClientContext';
@@ -158,6 +160,48 @@ class ClientContextStub extends BaseClientContextStub {
 }
 
 describe('CloudFetchResultHandler', () => {
+  it('keeps the converter failed after a corrupt prefetched LZ4 file', async () => {
+    const context = new ClientContextStub({ cloudFetchConcurrentDownloads: 1 });
+    const rowSetProvider = new ResultsProviderStub(
+      [{ ...sampleRowSet1, resultLinks: [...sampleRowSet1.resultLinks!, sampleRowSet2.resultLinks![0]] }],
+      undefined,
+    );
+    const compressed = compressFrameSync(Buffer.concat([sampleArrowSchema, sampleArrowBatch]));
+    for (const [index, body] of [compressed, Buffer.from('invalid LZ4 frame'), compressed].entries()) {
+      context.invokeWithRetryStub.onCall(index).resolves({
+        request: new Request('http://localhost'),
+        response: new Response(body, { status: 200 }),
+      });
+    }
+    const handler = sinon.spy(
+      new CloudFetchResultHandler(context, rowSetProvider, {
+        lz4Compressed: true,
+        status: { statusCode: TStatusCode.SUCCESS_STATUS },
+      }),
+    );
+    const converter = new ArrowResultConverter(context, handler, {
+      schema: {
+        columns: [
+          { columnName: '1', typeDesc: { types: [{ primitiveEntry: { type: TTypeId.INT_TYPE } }] }, position: 1 },
+        ],
+      },
+    });
+    const error = await converter.fetchNext({ limit: 10000 }).catch((cause) => cause);
+    expect(error).to.be.instanceOf(HiveDriverError);
+    expect(error.message).to.include('LZ4 frame');
+    const handlerCalls = { fetchNext: handler.fetchNext.callCount, hasMore: handler.hasMore.callCount };
+    const reads = [
+      () => converter.fetchNext({ limit: 10000 }),
+      () => converter.hasMore(),
+      () => converter.fetchNext({ limit: 10000 }),
+      () => converter.hasMore(),
+    ];
+    await Promise.all(reads.map((read) => assert.rejects(read, (cause) => cause === error)));
+    expect(handler.fetchNext.callCount).to.equal(handlerCalls.fetchNext);
+    expect(handler.hasMore.callCount).to.equal(handlerCalls.hasMore);
+    expect(context.invokeWithRetryStub.callCount).to.equal(2);
+  });
+
   it('should report pending data if there are any', async () => {
     const context = new ClientContextStub({ cloudFetchConcurrentDownloads: 1 });
     const rowSetProvider = new ResultsProviderStub([], undefined);
@@ -385,6 +429,24 @@ describe('CloudFetchResultHandler', () => {
     expect(rowCount).to.equal(1);
   });
 
+  it('accepts an empty compressed download and preserves its declared row count', async () => {
+    const context = new ClientContextStub();
+    const source = new ResultsProviderStub(
+      [{ ...sampleRowSet1, resultLinks: sampleRowSet1.resultLinks!.slice(0, 1) }],
+      undefined,
+    );
+    context.invokeWithRetryStub.resolves({
+      request: new Request('http://localhost'),
+      response: new Response(Buffer.alloc(0), { status: 200 }),
+    });
+    const handler = new CloudFetchResultHandler(context, source, {
+      lz4Compressed: true,
+      status: { statusCode: TStatusCode.SUCCESS_STATUS },
+    });
+    expect(await handler.fetchNext({ limit: 10000 })).to.deep.equal({ batches: [], rowCount: 1 });
+    expect(await handler.hasMore()).to.be.false;
+  });
+
   it('should handle LZ4 compressed data', async () => {
     const context = new ClientContextStub();
 
@@ -395,11 +457,12 @@ describe('CloudFetchResultHandler', () => {
       status: { statusCode: TStatusCode.SUCCESS_STATUS },
     });
 
-    const expectedBatch = Buffer.concat([sampleArrowSchema, sampleArrowBatch]);
-
     context.invokeWithRetryStub.callsFake(async () => ({
       request: new Request('localhost'),
-      response: new Response(compressFrameSync(expectedBatch), { status: 200 }),
+      response: new Response(
+        Buffer.concat([compressFrameSync(sampleArrowSchema), compressFrameSync(sampleArrowBatch)]),
+        { status: 200 },
+      ),
     }));
 
     expect(await rowSetProvider.hasMore()).to.be.true;
@@ -410,7 +473,7 @@ describe('CloudFetchResultHandler', () => {
     // it should use retry policy for all requests
     expect((context.connectionProvider.getRetryPolicy as SinonStub).called).to.be.true;
     expect(context.invokeWithRetryStub.called).to.be.true;
-    expect(batches).to.deep.eq([expectedBatch]);
+    expect(batches).to.deep.eq([sampleArrowSchema, sampleArrowBatch]);
   });
 
   it('should handle HTTP errors', async () => {

@@ -342,6 +342,21 @@ describe('DBSQLClient.connect', () => {
     logSpy.restore();
   });
 
+  it('defaults row-count failures off and accepts opt-in and opt-out on connect', async () => {
+    const client = new DBSQLClient();
+    expect(client.getConfig().failOnRowCountMismatch).to.be.false;
+    try {
+      await client.connect({ ...connectOptions, telemetryEnabled: false });
+      expect(client.getConfig().failOnRowCountMismatch).to.be.false;
+      await client.connect({ ...connectOptions, telemetryEnabled: false, failOnRowCountMismatch: true });
+      expect(client.getConfig().failOnRowCountMismatch).to.be.true;
+      await client.connect({ ...connectOptions, telemetryEnabled: false, failOnRowCountMismatch: false });
+      expect(client.getConfig().failOnRowCountMismatch).to.be.false;
+    } finally {
+      await client.close();
+    }
+  });
+
   for (const [useKernel, configuredWindow, expectedWindow] of [
     [false, undefined, 10],
     [true, undefined, 16],

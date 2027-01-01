@@ -40,6 +40,9 @@ export interface ClientConfig {
   // row objects. Off by default. See `ConnectionOptions.disableRowMaterialization`.
   disableRowMaterialization?: boolean;
 
+  /** See `ConnectionOptions.failOnRowCountMismatch`. Defaults to false. */
+  failOnRowCountMismatch?: boolean;
+
   // Telemetry configuration
   telemetryEnabled?: boolean;
   telemetryBatchSize?: number;

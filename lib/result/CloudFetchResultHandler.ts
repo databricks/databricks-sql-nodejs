@@ -97,7 +97,7 @@ export default class CloudFetchResultHandler implements IResultsProvider<ArrowBa
 
     const { batch } = settled;
     if (this.isLZ4Compressed) {
-      batch.batches = batch.batches.map((buffer) => LZ4()!.decode(buffer));
+      batch.batches = batch.batches.flatMap((buffer) => LZ4()!.decodeChunks(buffer));
     }
     return batch;
   }
