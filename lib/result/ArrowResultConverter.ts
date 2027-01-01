@@ -47,6 +47,9 @@ const identity: ValueConverter = (value) => value;
  */
 export const DURATION_UNIT_METADATA_KEY = 'databricks.arrow.duration_unit';
 const ZERO_BIGINT = BigInt(0);
+const SHIFT_32 = BigInt(32);
+const SHIFT_64 = BigInt(64);
+const SHIFT_96 = BigInt(96);
 const NS_PER_MICRO = BigInt(1_000);
 const NS_PER_MILLI = BigInt(1_000_000);
 const NS_PER_SEC = BigInt(1_000_000_000);
@@ -192,6 +195,16 @@ export function bigNumDecimalToString(value: bigint | string, scale: number): st
   const digits = (negative ? -unscaled : unscaled).toString().padStart(scale + 1, '0');
   const cut = digits.length - scale;
   return `${negative ? '-' : ''}${digits.slice(0, cut)}.${digits.slice(cut)}`;
+}
+
+export function decimal128ToBigInt(value: Uint32Array & Parameters<typeof bigNumToBigInt>[0]): bigint {
+  if (value.length !== 4) {
+    return BigInt(bigNumToBigInt(value));
+  }
+  return BigInt.asIntN(
+    128,
+    (BigInt(value[3]) << SHIFT_96) | (BigInt(value[2]) << SHIFT_64) | (BigInt(value[1]) << SHIFT_32) | BigInt(value[0]),
+  );
 }
 
 /**
@@ -484,8 +497,12 @@ export default class ArrowResultConverter implements IResultsProvider<Array<any>
       return result;
     }
     if (value instanceof MapRow) {
-      const result = value.toJSON();
-      // Map type consists of its key and value types. We need only value type here, key will be cast to string anyway
+      const keyType = fieldsMap.entries?.type.children.find((item) => item.name === 'key')?.type;
+      const result = DataType.isDecimal(keyType)
+        ? Object.fromEntries(
+            Array.from(value, ([key, item]) => [bigNumDecimalToString(decimal128ToBigInt(key), keyType.scale), item]),
+          )
+        : value.toJSON();
       const valueField = fieldsMap.entries?.type.children.find((item) => item.name === 'value');
       for (const key of Object.keys(result)) {
         result[key] = this.convertArrowTypes(
